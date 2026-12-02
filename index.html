@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.1 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -640,7 +640,9 @@ function computeLayout(ring, panel, s, opts = {}){
   const base = Math.max(0, Number(s.setback) || 0);
   const normals = edgeNormals(pts);
   const parapets = s.parapets || [];
-  const edgeSb = pts.map((_, i) => { const h = Number(parapets[i]) || 0; return base + (h > 0 ? shadowAlong(h, suns, normals[i] + Math.PI) : 0); });
+  const sbs = s.setbacks || [];
+  const baseOf = i => (sbs[i] !== '' && sbs[i] != null && !isNaN(+sbs[i])) ? Math.max(0, +sbs[i]) : base;
+  const edgeSb = pts.map((_, i) => { const h = Number(parapets[i]) || 0; return baseOf(i) + (h > 0 ? shadowAlong(h, suns, normals[i] + Math.PI) : 0); });
   const zonesLocal = obstacleZones(opts.obstacles, P, suns);
   // pitched roof (flush mount only): rows follow the contour lines, module depth is foreshortened in plan
   const pitch = s.mount !== 'tilted' ? Math.max(0, Math.min(75, Number(s.pitch) || 0)) * D2R : 0;
@@ -1358,13 +1360,16 @@ function renderSheet(keepScroll){
     <div class="note">Real (sloped) roof area ${fmt(A / Math.cos((+s.pitch) * D2R), 1)} m². On a pitched roof the modules lie flush in the roof plane.</div>` : ''}
     <h4>Edges, setback & parapets</h4>
     <div class="grid2" style="align-items:end">
-      <div><div class="inpLbl">Edge setback (access / wind zone)</div>${num('setback', s.setback, 'm')}</div>
+      <div><div class="inpLbl">Default edge setback (all edges)</div>${num('setback', s.setback, 'm')}</div>
       <div><div class="inpLbl">Parapet height — all edges</div>${num('parapetAll', '', 'm', 'e.g. 1.0')}</div>
     </div>
-    <div style="margin-top:8px">${a.ring.map((p, i) => { const q = a.ring[(i + 1) % a.ring.length], A1 = P.fwd(p), B1 = P.fwd(q);
+    <div class="edgeRow" style="grid-template-columns:36px 1fr 78px 78px;border:0;padding-bottom:0;color:var(--muted);font-size:11px"><div>Edge</div><div>length · faces</div><div>Setback</div><div>Parapet</div></div>
+    <div>${a.ring.map((p, i) => { const q = a.ring[(i + 1) % a.ring.length], A1 = P.fwd(p), B1 = P.fwd(q);
       const sbE = st && st.edgeSetbacks ? st.edgeSetbacks[i] : null;
-      return `<div class="edgeRow"><div class="e">E${i + 1}</div><div>${fmt(Math.hypot(B1[0] - A1[0], B1[1] - A1[1]), 1)} m · faces ${compass(nrmAll[i])}<small>${sbE != null ? 'effective setback ' + fmt(sbE, 2) + ' m' : 'parapet height →'}</small></div>${num('par' + i, (s.parapets || [])[i] || '', 'm', '0')}</div>`; }).join('')}</div>
-    <div class="rowBtns"><button class="sbtn" id="clearPar">Clear parapets</button></div>
+      const own = (s.setbacks || [])[i];
+      return `<div class="edgeRow" style="grid-template-columns:36px 1fr 78px 78px"><div class="e">E${i + 1}</div><div>${fmt(Math.hypot(B1[0] - A1[0], B1[1] - A1[1]), 1)} m · ${compass(nrmAll[i])}<small>${sbE != null ? 'effective ' + fmt(sbE, 2) + ' m' : '&nbsp;'}</small></div>${num('sb' + i, own ?? '', 'm', String(s.setback ?? 0))}${num('par' + i, (s.parapets || [])[i] || '', 'm', '0')}</div>`; }).join('')}</div>
+    <div class="rowBtns"><button class="sbtn" id="clearSb">Reset edge setbacks</button><button class="sbtn" id="clearPar">Clear parapets</button></div>
+    <div class="note">Empty setback = default value. Set per edge for street sides, neighbour walls, gutters or wind zones.</div>
     <div class="note">Parapets are part of the roof. How much their shadow pushes the panels back is decided by the shading rule in step 4.</div>`;
   }
   if (step === 'mount'){
@@ -1480,6 +1485,7 @@ function renderSheet(keepScroll){
       if (x > 0 && s.slopeAz == null){ let bi = 0, bd = 9; nrmAll.forEach((nn, j) => { const d = Math.abs(Math.atan2(Math.sin(nn - eqAz), Math.cos(nn - eqAz))); if (d < bd){ bd = d; bi = j; } }); s.slopeEdge = bi; s.slopeAz = Math.round(((nrmAll[bi] / D2R) % 360 + 360) % 360); }
       changed(); return; }
     if (i.dataset.num === 'slopeAz'){ const x = +v; if (!isNaN(x)){ s.slopeAz = ((x % 360) + 360) % 360; s.slopeEdge = null; } changed(); return; }
+    if (/^sb\d+$/.test(i.dataset.num)){ const k = +i.dataset.num.slice(2); s.setbacks = a.ring.map((_, j) => (s.setbacks || [])[j] ?? ''); s.setbacks[k] = v === '' || isNaN(+v) ? '' : Math.max(0, +v); changed(); return; }
     if (/^par\d+$/.test(i.dataset.num)){ const k = +i.dataset.num.slice(3); s.parapets = a.ring.map((_, j) => (s.parapets || [])[j] || 0); s.parapets[k] = isNaN(+v) ? 0 : +v; changed(); return; } s[i.dataset.num] = (i.dataset.num === 'rowGap' && v === '') ? '' : (isNaN(+v) ? s[i.dataset.num] : +v); changed(); });
   if ($('#importDb')) $('#importDb').onclick = () => $('#fileIn').click();
   $('#renArea').onclick = async () => { const nm = await modal({ title: 'Rename area', input: a.name, ok: 'Rename' }); if (nm){ a.name = nm; markDirty(); renderSheet(true); } };
@@ -1488,9 +1494,10 @@ function renderSheet(keepScroll){
   if ($('#editMods')) $('#editMods').onclick = () => startModEdit(a.id);
   sh.querySelectorAll('[data-slope]').forEach(b => b.onclick = () => { const i = +b.dataset.slope; s.slopeEdge = i; s.slopeAz = Math.round(((nrmAll[i] / D2R) % 360 + 360) % 360); changed(); });
   if ($('#clearPar')) $('#clearPar').onclick = () => { s.parapets = []; changed(); };
+  if ($('#clearSb')) $('#clearSb').onclick = () => { s.setbacks = []; changed(); };
   if ($('#runLayout')) $('#runLayout').onclick = () => runLayout(a, true);
   function changed(){
-    const { parapets, pitch, slopeAz, slopeEdge, ...rest } = s; LS.set('solarscout.lastSettings', rest);
+    const { parapets, setbacks, pitch, slopeAz, slopeEdge, ...rest } = s; LS.set('solarscout.lastSettings', rest);
     if (a.manual && a.modules?.length) toast('Layout re-distributed — manual module edits were replaced');
     a.manual = false;
     renderAll();
@@ -1610,6 +1617,7 @@ function edCommit(){
     const a = areaById(ed.id);
     // ring size changed → per-edge parapets no longer line up
     if (a.settings.parapets && a.settings.parapets.length !== r.length) a.settings.parapets = r.map((_, j) => a.settings.parapets[j] || 0);
+    if (a.settings.setbacks && a.settings.setbacks.length !== r.length) a.settings.setbacks = r.map((_, j) => a.settings.setbacks[j] ?? '');
     if (a.settings.slopeEdge != null && a.settings.slopeEdge >= r.length) a.settings.slopeEdge = null;
     if (a.modules?.length) { const res = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = res.modules; a.orients = res.orients; a.faces = res.faces; a.levels = res.levels; a.stats = res.stats; a.manual = false; a.strings = null; }
   } else relayoutAll();
