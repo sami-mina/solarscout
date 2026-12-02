@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.2 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.3 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -947,7 +947,7 @@ function buildMap(){
     map.addLayer({ id: 'shade-map', type: 'fill', source: 'shadeMap', paint: { 'fill-color': ['interpolate', ['linear'], ['get', 'l'], 0.5, 'rgba(255,230,120,0.25)', 3, 'rgba(255,176,32,0.55)', 5, 'rgba(255,107,61,0.65)', 10, 'rgba(224,69,123,0.72)', 30, 'rgba(70,20,110,0.85)'] } });
     map.addLayer({ id: 'modules-fill', type: 'fill', source: 'modules', paint: { 'fill-color': ['coalesce', ['get', 'c'], ['case', ['==', ['get', 'o'], 'L'], '#2B5BD7', '#1C3FAA']], 'fill-opacity': 0.93 } });
     map.addLayer({ id: 'modules-line', type: 'line', source: 'modules', paint: { 'line-color': '#A9C8FF', 'line-width': ['interpolate', ['linear'], ['zoom'], 17, 0.3, 21, 1.4] } });
-    map.addLayer({ id: 'sun-mods', type: 'fill', source: 'sunMods', paint: { 'fill-color': '#FF8A3D', 'fill-opacity': 0.9 } });
+    map.addLayer({ id: 'sun-mods', type: 'fill', source: 'sunMods', paint: { 'fill-color': ['interpolate', ['linear'], ['get', 'f'], 0.15, '#FFE066', 0.34, '#FFB020', 0.5, '#FF7A2E', 0.67, '#F0453A', 1, '#A0102A'], 'fill-opacity': 0.92 } });
     map.addLayer({ id: 'sun-shade', type: 'fill', source: 'sunShade', paint: { 'fill-color': 'rgba(0,0,0,0.42)' } });
     map.addLayer({ id: 'obs-shade', type: 'fill', source: 'obsShade', paint: { 'fill-color': 'rgba(0,0,0,0.38)' } });
     map.addLayer({ id: 'obs-fill', type: 'fill', source: 'obstacles', paint: { 'fill-color': ['case', ['get', 'sel'], 'rgba(255,84,112,0.65)', 'rgba(255,84,112,0.42)'] } });
@@ -2609,13 +2609,15 @@ function renderSun(){
   }
   const sc = sunScene(sun, O);
   map.getSource('sunShade').setData({ type: 'FeatureCollection', features: sc.shadows.map(p => ({ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ringClosed(p)] } })) });
-  map.getSource('sunMods').setData({ type: 'FeatureCollection', features: sc.shaded.map(m => ({ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ringClosed(m)] } })) });
+  map.getSource('sunMods').setData({ type: 'FeatureCollection', features: sc.shaded.map((m, i) => ({ type: 'Feature', properties: { f: sc.fracs[sc.shadedKeys[i]] || 0 }, geometry: { type: 'Polygon', coordinates: [ringClosed(m)] } })) });
   const mpp = 40075016.7 * Math.cos(O[1] * D2R) / (512 * Math.pow(2, map.getZoom()));   // metres per screen pixel
   const len = 120 * mpp * Math.max(0.4, Math.cos(sun.el)), end = sc.P.inv([Math.sin(sun.az) * len, Math.cos(sun.az) * len]);
   map.getSource('sunRay').setData({ type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [O, end] } }] });
   if (!sunSt.marker){ const el = document.createElement('div'); el.className = 'sunMk'; el.textContent = '☀️'; sunSt.marker = new maplibregl.Marker({ element: el }).setLngLat(end).addTo(map); }
   else sunSt.marker.setLngLat(end);
-  const shadeTxt = sc.total ? `<b>${sc.shaded.length}</b> of ${sc.total} modules shaded · ≈ <b>${fmt(sc.powerLost * 100, 1)} %</b> of beam power lost` : 'No modules laid out yet';
+  const cnt = [1 / 6, 1 / 3, 1 / 2, 2 / 3, 1].map((lv, k, arr) => Object.values(sc.fracs).filter(f => f > (k ? arr[k - 1] : 0) + 1e-6 && f <= lv + 1e-6).length);
+  const legend = `<span style="white-space:nowrap">${[['#FFE066', '1/6'], ['#FFB020', '1/3'], ['#FF7A2E', '1/2'], ['#F0453A', '2/3'], ['#A0102A', 'all']].map(([c, l], k) => `<span style="color:${c}">■</span> ${l} ${cnt[k] ? '(' + cnt[k] + ')' : ''}`).join(' ')}</span>`;
+  const shadeTxt = sc.total ? `<b>${sc.shaded.length}</b> of ${sc.total} modules shaded · ≈ <b>${fmt(sc.powerLost * 100, 1)} %</b> of beam power lost now<br>${legend} <span style="color:var(--muted)">of a module's power lost</span>` : 'No modules laid out yet';
   $('#sunInfo').innerHTML = `☀ Az <b>${Math.round(sun.az / D2R)}° ${compass(sun.az)}</b> · El <b>${elD.toFixed(1)}°</b> · ${times} · UTC${tz >= 0 ? '+' : ''}${tz}<br>${shadeTxt} · ${(project.obstacles || []).filter(o => +o.height > 0).length} obstacle(s) · ${project.areas.reduce((s, a) => s + (a.settings.parapets || []).filter(h => +h > 0).length, 0)} parapet edge(s)`;
   if ($('#sheet').classList.contains('open') && $('#sunCv')) drawSunChartIn();
 }
