@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.4 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.5 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -469,7 +469,7 @@ function sunPositions(lat, win){
   return out;
 }
 // Flexible shading rule: { mode: 'window'|'annual'|'both'|'none', md: 'MM-DD', from, to (solar hours), maxLoss (%) }
-const DEFAULT_RULE = { mode: 'window', md: '12-21', from: 10, to: 14, maxLoss: 5 };
+const DEFAULT_RULE = { mode: 'none', md: '12-21', from: 10, to: 14, maxLoss: 5 };
 function doyOf(md){ const [m, d] = String(md || '12-21').split('-').map(Number); return Math.round((Date.UTC(2026, (m || 12) - 1, d || 21) - Date.UTC(2026, 0, 1)) / 864e5) + 1; }
 function declination(doy){ return 23.45 * Math.sin(2 * Math.PI * (284 + doy) / 365) * D2R; }
 function sunAt(lat, dec, h){   // h = solar hours from noon
