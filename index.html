@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.1 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.2 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -795,6 +795,8 @@ const OBS_TYPES = [
   { k: 'wall',  n: 'Wall / parapet',      i: '🧱', h: 1.0, c: 0.3 },
   { k: 'chim',  n: 'Chimney / vent',      i: '🏭', h: 1.0, c: 0.4 },
   { k: 'sky',   n: 'Skylight / hatch',    i: '🪟', h: 0.3, c: 0.4 },
+  { k: 'bldg',  n: 'Neighbouring building', i: '🏢', h: 6, c: 0 },
+  { k: 'tree',  n: 'Tree',                i: '🌳', h: 5,   c: 0 },
   { k: 'other', n: 'No-go zone',          i: '⛔', h: 0,   c: 0.3 }
 ];
 const obsType = k => OBS_TYPES.find(t => t.k === k) || OBS_TYPES[OBS_TYPES.length - 1];
@@ -1123,7 +1125,7 @@ function openObstList(){
   const sh = openSheetHtml(`${sheetHead(3, '🧱 Obstacles', `${obs.length} on the roof · anything that casts shade or blocks panels`)}
     <div>${obs.length ? obs.map((o, i) => { const t = obsType(o.type); return `<div class="edgeRow" data-ob="${o.id}" style="grid-template-columns:40px 1fr 60px;cursor:pointer"><div style="font-size:22px">${t.i}</div><div><b>${esc(t.n)}</b><small>height ${fmt(+o.height || 0, 2)} m · clearance ${fmt(+o.clearance || 0, 2)} m</small></div><div style="text-align:right;color:var(--muted)">edit ›</div></div>`; }).join('') : '<div class="note">No obstacles yet. Tanks, solar water heaters, AC units, stair rooms and walls all cast shade — outline each one with its height.</div>'}</div>
     <button class="btn-primary go-btn" id="obAdd">＋ Draw an obstacle</button>
-    <div class="note">Parapets belong to the roof edges (step 2). Neighbouring buildings or trees can be drawn as obstacles with their height above this roof.</div>
+    <div class="note">Shade from outside the roof counts too: draw a <b style="color:var(--txt)">neighbouring building</b> or <b style="color:var(--txt)">tree</b> on the map (outside your roof outline), then set its height <b style="color:var(--txt)">above your roof level</b> — e.g. a building 9 m taller than yours = 9 m. Only the part higher than your roof casts shade. Parapets belong to the roof edges (step 2).</div>
     ${navFooter(3)}`);
   sh.querySelectorAll('[data-ob]').forEach(r => r.onclick = () => openObstacle(r.dataset.ob));
   $('#obAdd').onclick = () => { if (!project.areas.length) return toast('Draw the roof first (step 2)'); startDraw('obstacle'); };
@@ -1276,7 +1278,7 @@ function updateDrawBar(){
   if (draft.length >= 3){ const P = makeProj(centroid(draft)); stat += ` · ${fmt(areaM2(draft.map(P.fwd)), 1)} m²`; }
   $('#drawStat').textContent = stat;
   $('#dFinish').disabled = draft.length < 3; $('#dUndo').disabled = !draft.length;
-  $('#drawHint').textContent = draft.length < 3 ? (drawTarget === 'obstacle' ? 'Obstacle: tap its corners (tank, AC, stairs…)' : 'Tap each roof corner on the image.') : 'Tap the first point (orange) or “Close shape”.';
+  $('#drawHint').textContent = draft.length < 3 ? (drawTarget === 'obstacle' ? 'Obstacle: tap its corners — on the roof or a neighbouring building / tree' : 'Tap each roof corner on the image.') : 'Tap the first point (orange) or “Close shape”.';
   renderDraft(); renderEdgeLabels(draft, false);
 }
 function onMapClick(e){
@@ -1534,7 +1536,7 @@ function openObstacle(id){
     <h4>Type</h4>
     <div class="types">${OBS_TYPES.map(x => `<button data-t="${x.k}" class="${x.k === ob.type ? 'on' : ''}"><span style="font-size:18px">${x.i}</span>${esc(x.n)}</button>`).join('')}</div>
     <div class="grid2" style="margin-top:14px">
-      <div><div class="inpLbl">Height above roof</div><div class="inp"><input inputmode="decimal" id="obH" value="${ob.height}"><span>m</span></div></div>
+      <div><div class="inpLbl">${ob.type === 'bldg' || ob.type === 'tree' ? 'Height above YOUR roof (0 if lower)' : 'Height above roof'}</div><div class="inp"><input inputmode="decimal" id="obH" value="${ob.height}"><span>m</span></div></div>
       <div><div class="inpLbl">Clearance around it</div><div class="inp"><input inputmode="decimal" id="obC" value="${ob.clearance}"><span>m</span></div></div>
     </div>
     <div class="note">${R.mode === 'window' || R.mode === 'both' ? `Dark area on the map = its shadow during the no-shade window (${ruleLabel(R)}).` : 'Its shadow is handled by the annual shade map (step 4).'} Noon shadow length on ${mdLabel(R.md)}: ${fmt((Number(ob.height) || 0) / Math.tan(sun.el), 2)} m. No modules are placed in the obstacle or its clearance.</div>
