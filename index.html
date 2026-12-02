@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.3 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.4 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -333,7 +333,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       <b id="sunClock">12:00</b>
     </div>
     <div id="sunInfo"></div>
-    <div class="btns"><button class="go" id="sunChartBtn">📈 Sun path chart</button><button id="sunClose">Close</button></div>
+    <div class="btns"><button id="dayMapBtn">🗺 Day map</button><button class="go" id="sunChartBtn">📈 Sun path</button><button id="sunClose">Close</button></div>
   </div>
 
   <div id="sheet"></div>
@@ -948,7 +948,7 @@ function buildMap(){
     map.addLayer({ id: 'modules-fill', type: 'fill', source: 'modules', paint: { 'fill-color': ['coalesce', ['get', 'c'], ['case', ['==', ['get', 'o'], 'L'], '#2B5BD7', '#1C3FAA']], 'fill-opacity': 0.93 } });
     map.addLayer({ id: 'modules-line', type: 'line', source: 'modules', paint: { 'line-color': '#A9C8FF', 'line-width': ['interpolate', ['linear'], ['zoom'], 17, 0.3, 21, 1.4] } });
     map.addLayer({ id: 'sun-mods', type: 'fill', source: 'sunMods', paint: { 'fill-color': ['interpolate', ['linear'], ['get', 'f'], 0.15, '#FFE066', 0.34, '#FFB020', 0.5, '#FF7A2E', 0.67, '#F0453A', 1, '#A0102A'], 'fill-opacity': 0.92 } });
-    map.addLayer({ id: 'sun-shade', type: 'fill', source: 'sunShade', paint: { 'fill-color': 'rgba(0,0,0,0.42)' } });
+    map.addLayer({ id: 'sun-shade', type: 'fill', source: 'sunShade', paint: { 'fill-color': '#000', 'fill-opacity': 0.42 } });
     map.addLayer({ id: 'obs-shade', type: 'fill', source: 'obsShade', paint: { 'fill-color': 'rgba(0,0,0,0.38)' } });
     map.addLayer({ id: 'obs-fill', type: 'fill', source: 'obstacles', paint: { 'fill-color': ['case', ['get', 'sel'], 'rgba(255,84,112,0.65)', 'rgba(255,84,112,0.42)'] } });
     map.addLayer({ id: 'obs-line', type: 'line', source: 'obstacles', paint: { 'line-color': '#FF5470', 'line-width': ['case', ['get', 'sel'], 3, 2] } });
@@ -2269,16 +2269,38 @@ function casterShadow(c, sun){
   return convexHull(c.pts.concat(c.pts.map(p => [p[0] + v[0], p[1] + v[1]])));
 }
 // Annual shade map of one roof area: share of the yearly sunlight on the module plane lost to shading, per grid cell
-const shadeCache = {};
+const shadeCache = {}, dayCache = {};
+function geoKey(a){ return JSON.stringify([a.ring, project.obstacles, project.areas.map(x => [x.ring, x.settings.parapets]), a.settings.mount, a.settings.tilt, a.settings.pitch, a.settings.slopeAz]); }
 function shadeGridFor(a){
-  const key = JSON.stringify([a.ring, project.obstacles, project.areas.map(x => [x.ring, x.settings.parapets]), a.settings.mount, a.settings.tilt, a.settings.pitch, a.settings.slopeAz]);
+  const key = geoKey(a);
   const c = shadeCache[a.id]; if (c && c.key === key) return c;
+  return (shadeCache[a.id] = buildGrid(a, yearSamples(centroid(a.ring)[1], areaPlane(a)), key));
+}
+// Clear-sky samples over one day (every 10 min), same weighting as the year map
+function daySamples(lat, plane, date){
+  const [y, m, d] = date.split('-').map(Number), doy = Math.round((Date.UTC(y, m - 1, d) - Date.UTC(y, 0, 1)) / 864e5) + 1, dec = declination(doy);
+  const out = []; let tot = 0;
+  for (let h = -8; h <= 8 + 1e-9; h += 1 / 6){
+    const s = sunAt(lat, dec, h); if (s.el < 2 * D2R) continue;
+    const am = 1 / Math.sin(s.el), dni = 1353 * Math.pow(0.7, Math.pow(am, 0.678));
+    const cosI = Math.sin(s.el) * Math.cos(plane.tilt) + Math.cos(s.el) * Math.sin(plane.tilt) * Math.cos(s.az - plane.az);
+    const wb = dni * Math.max(0, cosI), wd = 0.1 * dni * (1 + Math.cos(plane.tilt)) / 2;
+    out.push({ ...s, wb, wd }); tot += wb + wd;
+  }
+  return { samples: out, tot };
+}
+function dayGridFor(a, date){
+  const key = geoKey(a) + date, c = dayCache[a.id];
+  if (c && c.key === key) return c;
+  return (dayCache[a.id] = buildGrid(a, daySamples(centroid(a.ring)[1], areaPlane(a), date), key));
+}
+function buildGrid(a, S, key){
   const O = centroid(a.ring), P = makeProj(O), ring = a.ring.map(P.fwd), bb = bboxOf(ring);
   const A = areaM2(ring), cs = A > 4000 ? 1 : A > 1200 ? 0.75 : 0.5;
   const x0 = bb.x0, y0 = bb.y0, nx = Math.max(1, Math.ceil((bb.x1 - x0) / cs)), ny = Math.max(1, Math.ceil((bb.y1 - y0) / cs));
   const inside = new Uint8Array(nx * ny), shaded = new Float64Array(nx * ny), stamp = new Int32Array(nx * ny).fill(-1);
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) if (pip([x0 + (i + 0.5) * cs, y0 + (j + 0.5) * cs], ring)) inside[j * nx + i] = 1;
-  const { samples, tot } = yearSamples(O[1], areaPlane(a)), cl = casters(P);
+  const { samples, tot } = S, cl = casters(P);
   samples.forEach((sun, si) => {
     if (sun.wb <= 0) return;
     cl.forEach(cc => {
@@ -2294,7 +2316,7 @@ function shadeGridFor(a){
   const loss = new Float32Array(nx * ny); for (let k = 0; k < loss.length; k++) loss[k] = inside[k] ? shaded[k] / tot : 0;
   let nIn = 0, nOk = 0; const thr = (project.shade.maxLoss || 5) / 100;
   for (let k = 0; k < loss.length; k++) if (inside[k]){ nIn++; if (loss[k] <= thr) nOk++; }
-  return (shadeCache[a.id] = { key, P, x0, y0, cs, nx, ny, inside, loss, okShare: nIn ? nOk / nIn : 1 });
+  return { key, P, x0, y0, cs, nx, ny, inside, loss, okShare: nIn ? nOk / nIn : 1 };
 }
 function lossAt(g, x, y){ const i = Math.floor((x - g.x0) / g.cs), j = Math.floor((y - g.y0) / g.cs); if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) return 0; return g.loss[j * g.nx + i]; }
 // Options for the layout engine from the project's shading rule
@@ -2303,12 +2325,13 @@ function layoutOpts(a){
   if (rule.mode === 'annual' || rule.mode === 'both'){ const g = shadeGridFor(a), thr = (Number(rule.maxLoss) || 5) / 100; o.shadeOk = (x, y) => lossAt(g, x, y) <= thr + 1e-9; }
   return o;
 }
-let showShadeMap = false;
+let showShadeMap = false, showDayMap = false;
 function renderShadeMap(){
   if (!mapReady) return;
   const f = [];
-  if (showShadeMap && project) project.areas.forEach(a => {
-    const g = shadeGridFor(a), P = g.P;
+  const dayMode = mode === 'sun' && showDayMap && sunSt.date;
+  if ((showShadeMap || dayMode) && project) project.areas.forEach(a => {
+    const g = dayMode ? dayGridFor(a, sunSt.date) : shadeGridFor(a), P = g.P;
     for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++){
       const k = j * g.nx + i; if (!g.inside[k] || g.loss[k] < 0.005) continue;
       const x = g.x0 + i * g.cs, y = g.y0 + j * g.cs;
@@ -2588,7 +2611,8 @@ function exitSun(silent){
   $('#sunBar').style.display = 'none';
   if (was) $('#fabs').style.display = 'flex';
   if (sunSt.marker){ sunSt.marker.remove(); sunSt.marker = null; }
-  if (was && !silent) renderAll(); else if (mapReady) renderSun();
+  if (was && showDayMap){ showDayMap = false; $('#dayMapBtn').textContent = '🗺 Day map'; }
+  if (was && !silent) renderAll(); else if (mapReady){ renderSun(); renderShadeMap(); }
 }
 function syncSunBar(){
   const r = sunRange(), sl = $('#sunTime');
@@ -2608,6 +2632,9 @@ function renderSun(){
     $('#sunInfo').innerHTML = `<b>Sun below the horizon</b> · ${times} · UTC${tz >= 0 ? '+' : ''}${tz}`; return;
   }
   const sc = sunScene(sun, O);
+  // shadow strength = clear-sky beam irradiance the shadow is blocking right now (on a horizontal surface)
+  const am = 1 / Math.sin(Math.max(sun.el, 1 * D2R)), dniNow = 1353 * Math.pow(0.7, Math.pow(am, 0.678)), ghiBeam = dniNow * Math.sin(sun.el);
+  map.setPaintProperty('sun-shade', 'fill-opacity', 0.1 + 0.55 * Math.min(1, ghiBeam / 900));
   map.getSource('sunShade').setData({ type: 'FeatureCollection', features: sc.shadows.map(p => ({ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ringClosed(p)] } })) });
   map.getSource('sunMods').setData({ type: 'FeatureCollection', features: sc.shaded.map((m, i) => ({ type: 'Feature', properties: { f: sc.fracs[sc.shadedKeys[i]] || 0 }, geometry: { type: 'Polygon', coordinates: [ringClosed(m)] } })) });
   const mpp = 40075016.7 * Math.cos(O[1] * D2R) / (512 * Math.pow(2, map.getZoom()));   // metres per screen pixel
@@ -2618,7 +2645,8 @@ function renderSun(){
   const cnt = [1 / 6, 1 / 3, 1 / 2, 2 / 3, 1].map((lv, k, arr) => Object.values(sc.fracs).filter(f => f > (k ? arr[k - 1] : 0) + 1e-6 && f <= lv + 1e-6).length);
   const legend = `<span style="white-space:nowrap">${[['#FFE066', '1/6'], ['#FFB020', '1/3'], ['#FF7A2E', '1/2'], ['#F0453A', '2/3'], ['#A0102A', 'all']].map(([c, l], k) => `<span style="color:${c}">■</span> ${l} ${cnt[k] ? '(' + cnt[k] + ')' : ''}`).join(' ')}</span>`;
   const shadeTxt = sc.total ? `<b>${sc.shaded.length}</b> of ${sc.total} modules shaded · ≈ <b>${fmt(sc.powerLost * 100, 1)} %</b> of beam power lost now<br>${legend} <span style="color:var(--muted)">of a module's power lost</span>` : 'No modules laid out yet';
-  $('#sunInfo').innerHTML = `☀ Az <b>${Math.round(sun.az / D2R)}° ${compass(sun.az)}</b> · El <b>${elD.toFixed(1)}°</b> · ${times} · UTC${tz >= 0 ? '+' : ''}${tz}<br>${shadeTxt} · ${(project.obstacles || []).filter(o => +o.height > 0).length} obstacle(s) · ${project.areas.reduce((s, a) => s + (a.settings.parapets || []).filter(h => +h > 0).length, 0)} parapet edge(s)`;
+  const dayNote = showDayMap ? `<br><span style="color:var(--muted)">Day map: % of ${esc(sunSt.date)}'s sunlight lost per spot — ${[['rgba(255,230,120,.9)', '1–3'], ['#FFB020', '5'], ['#FF6B3D', '10'], ['#E0457B', '20'], ['#5A2A86', '30+']].map(([c, l]) => `<span style="color:${c}">■</span> ${l}`).join(' ')} %</span>` : '';
+  $('#sunInfo').innerHTML = `☀ Az <b>${Math.round(sun.az / D2R)}° ${compass(sun.az)}</b> · El <b>${elD.toFixed(1)}°</b> · beam ≈ <b>${Math.round(ghiBeam)} W/m²</b> (clear sky) · ${times} · UTC${tz >= 0 ? '+' : ''}${tz}<br>${shadeTxt} · ${(project.obstacles || []).filter(o => +o.height > 0).length} obstacle(s) · ${project.areas.reduce((s, a) => s + (a.settings.parapets || []).filter(h => +h > 0).length, 0)} parapet edge(s)${dayNote}`;
   if ($('#sheet').classList.contains('open') && $('#sunCv')) drawSunChartIn();
 }
 function sunStop(){ sunSt.playing = false; clearInterval(sunSt.timer); sunSt.timer = null; $('#sunPlay').textContent = '▶'; }
@@ -2635,9 +2663,10 @@ $('#compass').onclick = () => { if (map) map.easeTo({ bearing: 0, duration: 400 
 $('#sunClose').onclick = () => exitSun();
 $('#sunPlay').onclick = () => sunPlay();
 $('#sunTime').oninput = e => { sunStop(); sunSt.min = +e.target.value; $('#sunClock').textContent = hm(sunSt.min); renderSun(); };
-$('#sunDate').onchange = e => { if (!e.target.value) return; sunSt.date = e.target.value; syncSunBar(); renderSun(); };
-document.querySelectorAll('.sunPre').forEach(b => b.onclick = () => { sunSt.date = (sunSt.date || todayStr()).slice(0, 4) + '-' + b.dataset.md; $('#sunDate').value = sunSt.date; syncSunBar(); renderSun(); });
+$('#sunDate').onchange = e => { if (!e.target.value) return; sunSt.date = e.target.value; syncSunBar(); renderSun(); renderShadeMap(); };
+document.querySelectorAll('.sunPre').forEach(b => b.onclick = () => { sunSt.date = (sunSt.date || todayStr()).slice(0, 4) + '-' + b.dataset.md; $('#sunDate').value = sunSt.date; syncSunBar(); renderSun(); renderShadeMap(); });
 $('#sunChartBtn').onclick = () => openSunChart();
+$('#dayMapBtn').onclick = () => { showDayMap = !showDayMap; $('#dayMapBtn').textContent = showDayMap ? '🙈 Hide day map' : '🗺 Day map'; renderShadeMap(); renderSun(); };
 
 function sunChartOpts(){
   const O = sunSite();
