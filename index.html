@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v0.7 · Guided design path · shading rule & shade map · tables, East–West, walkways</div>
+  <div class="ver">v0.8 · Guided design · shade map · tables & East–West · bypass-diode shading check</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -1166,7 +1166,7 @@ function openCheck(){
   const sh = openSheetHtml(`${sheetHead(8, '🔎 Shading check', C ? `Last run ${new Date(C.at).toLocaleString()} · rule: ${esc(C.rule)}` : 'Annual shading loss of each module in the final layout')}
     <button class="btn-primary go-btn" id="ckRun" style="margin-top:6px">${stale ? '▶ Run annual check' : '↻ Run again'}</button>
     <div style="margin-top:10px">${rows || '<div class="note">No modules laid out yet (step 7).</div>'}</div>
-    <div class="note">Includes obstacles, parapets and row-to-row shading (tilted rows). Clear-sky weighting on the module plane, 21st of each month every 30 min. Conservative: a module counts as lost for a time step when any shadow touches it (tilted: its lower edge). Modules are coloured by loss on the map.</div>
+    <div class="note">Includes obstacles, parapets and row-to-row shading (tilted rows). Clear-sky weighting on the module plane, 21st of each month every 30 min. Each module is split into its 3 bypass-diode sections × 2 half-cut halves: a shaded half costs 1/6 of the module, a fully shaded section 1/3 (e.g. row shade on the lower edge ≈ 50 % in portrait, 33 % in landscape). String mismatch is not modelled yet. Modules are coloured by loss on the map.</div>
     <div class="rowBtns"><button class="sbtn" id="ckSun">☀ Sun & shadow simulation</button>${project.areas.some(a => a.modules?.length) ? '<button class="sbtn" id="ckEdit">✋ Remove shaded modules</button>' : ''}</div>
     ${navFooter(8)}`);
   $('#ckRun').onclick = () => { $('#ckRun').innerHTML = '<span class="spinner"></span> Computing the year…'; runCheck(() => { renderAll(); openCheck(); }); };
@@ -2040,13 +2040,13 @@ function runCheck(done){
     for (let h = -7.75; h <= 7.75; h += 0.5){
       const s = sunAt(lat, dec, h); if (s.el < 2 * D2R) continue;
       const am = 1 / Math.sin(s.el), dni = 1353 * Math.pow(0.7, Math.pow(am, 0.678));
-      const sc = sunScene(s, O), hit = new Set(sc.shadedKeys);
+      const sc = sunScene(s, O), fr = sc.fracs;
       per.forEach((x, ai) => {
         const cosI = Math.sin(s.el) * Math.cos(x.plane.tilt) + Math.cos(s.el) * Math.sin(x.plane.tilt) * Math.cos(s.az - x.plane.az);
         const wb = dni * Math.max(0, cosI), wd = 0.1 * dni * (1 + Math.cos(x.plane.tilt)) / 2;
         totals[ai] += wb + wd;
         const idx = project.areas.indexOf(x.a);
-        for (let mi = 0; mi < x.shaded.length; mi++) if (hit.has(idx + ':' + mi)) x.shaded[mi] += wb;
+        for (let mi = 0; mi < x.shaded.length; mi++){ const f = fr[idx + ':' + mi]; if (f) x.shaded[mi] += wb * f; }
       });
     }
     setTimeout(step, 0);
@@ -2120,36 +2120,55 @@ function sunScene(sun, O){
     const tilted = (st.mount === 'tilted' || st.mount === 'ew') && tilt > 0 && a.stats && a.stats.faceAz != null;
     const pnl = panelById(st.panelId), Lm = pnl.length / 1000, Wm = pnl.width / 1000;
     (a.modules || []).forEach((m, mi) => {
-      const q = m.map(P.fwd), key = ai + ':' + mi;
-      if (!tilted){ targets.push({ pts: q, key, ll: m }); return; }
+      const q = m.map(P.fwd), key = ai + ':' + mi, o = (a.orients || [])[mi] || 'P', lv = (a.levels || [])[mi] || 0;
+      // module axes: e1 along the row (q0→q1), e2 across the row (q0→q3)
+      const e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]], e2 = [q[3][0] - q[0][0], q[3][1] - q[0][1]];
+      const at = (u, w) => [q[0][0] + u * e1[0] + w * e2[0], q[0][1] + u * e1[1] + w * e2[1]];
+      // 3 bypass-diode sections along the module length × 2 half-cut halves → 6 sub-cells in (u, w)
+      const subs = [];
+      for (let i = 0; i < 3; i++) for (let h = 0; h < 2; h++)
+        subs.push(o === 'L' ? { sec: i, u0: h / 2, u1: (h + 1) / 2, w0: i / 3, w1: (i + 1) / 3 } : { sec: i, u0: i / 3, u1: (i + 1) / 3, w0: h / 2, w1: (h + 1) / 2 });
+      if (!tilted){
+        subs.forEach(c => { const f = 0.03; c.poly = [at(c.u0 + f / 3, c.w0 + f / 3), at(c.u1 - f / 3, c.w0 + f / 3), at(c.u1 - f / 3, c.w1 - f / 3), at(c.u0 + f / 3, c.w1 - f / 3)]; });
+        targets.push({ subs, key, ll: m }); return;
+      }
       const fz = (a.faces || [])[mi] === 'B' && a.stats.faceAz2 != null ? a.stats.faceAz2 : a.stats.faceAz;
       const back = fz + Math.PI; let hi = 0, bd = 9;
       edgeNormals(q).forEach((n, i) => { const d = Math.abs(Math.atan2(Math.sin(n - back), Math.cos(n - back))); if (d < bd){ bd = d; hi = i; } });
       const A = q[hi], B = q[(hi + 1) % 4], C = q[(hi + 2) % 4], D = q[(hi + 3) % 4];
-      const v = vec(((a.orients || [])[mi] === 'L' ? Wm : Lm) * ((a.levels || [])[mi] + 1 || 1) * Math.sin(tilt));
+      const slopeDim = o === 'L' ? Wm : Lm;
+      const v = vec(slopeDim * (lv + 1) * Math.sin(tilt));
       shadows.push({ pts: convexHull([C, D, add(A, v), add(B, v)]), src: key });
-      const ux = D[0] - C[0], uy = D[1] - C[1], len = Math.hypot(ux, uy) || 1, f = Math.min(0.03, len / 4) / len;
-      targets.push({ pts: [[C[0] + ux * f, C[1] + uy * f], [D[0] - ux * f, D[1] - uy * f]], key, ll: m });
+      // which side (w = 0 or w = 1) is the low (front) edge?
+      const mF = [(C[0] + D[0]) / 2, (C[1] + D[1]) / 2], m0 = at(0.5, 0), m1 = at(0.5, 1);
+      const low0 = Math.hypot(mF[0] - m0[0], mF[1] - m0[1]) < Math.hypot(mF[0] - m1[0], mF[1] - m1[1]);
+      subs.forEach(c => {
+        const wl = low0 ? c.w0 + 0.02 : c.w1 - 0.02, up = low0 ? wl : 1 - wl;
+        const z = (lv + up) * slopeDim * Math.sin(tilt), dz = vec(z);
+        // a point at height z is in the shade when its ground projection (along the sun ray) is
+        c.pts = [0.15, 0.5, 0.85].map(r => { const Q = at(c.u0 + (c.u1 - c.u0) * r, wl); return [Q[0] + dz[0], Q[1] + dz[1]]; });
+      });
+      targets.push({ subs, key, ll: m });
     });
   });
   // spatial grid over shadows
   const cell = 4, grid = new Map(), cells = (bb, fn) => { for (let x = Math.floor(bb.x0 / cell); x <= Math.floor(bb.x1 / cell); x++) for (let y = Math.floor(bb.y0 / cell); y <= Math.floor(bb.y1 / cell); y++) fn(x + ',' + y); };
   shadows.forEach((s, i) => { s.bb = bboxOf(s.pts); cells(s.bb, c => { let l = grid.get(c); if (!l) grid.set(c, l = []); l.push(i); }); });
-  const shaded = [], shadedKeys = [];
+  const near = (bb, key) => { const out = new Set(); cells(bb, c => { for (const i of grid.get(c) || []){ const s = shadows[i]; if (s.src !== key && !(bb.x1 < s.bb.x0 || bb.x0 > s.bb.x1 || bb.y1 < s.bb.y0 || bb.y0 > s.bb.y1)) out.add(i); } }); return [...out]; };
+  const shaded = [], shadedKeys = [], fracs = {};
   targets.forEach(t => {
-    const bb = bboxOf(t.pts), seen = new Set(); let hit = false;
-    cells(bb, c => {
-      if (hit) return;
-      for (const i of grid.get(c) || []){
-        if (seen.has(i)) continue; seen.add(i);
-        const s = shadows[i];
-        if (s.src === t.key || bb.x1 < s.bb.x0 || bb.x0 > s.bb.x1 || bb.y1 < s.bb.y0 || bb.y0 > s.bb.y1) continue;
-        if (overlaps(t.pts, s.pts)){ hit = true; return; }
-      }
+    const lost = [0, 0, 0];
+    t.subs.forEach(c => {
+      const geom = c.poly || c.pts, bb = bboxOf(geom), cand = near(bb, t.key);
+      const hit = cand.some(i => c.poly ? overlaps(c.poly, shadows[i].pts) : c.pts.some(p => pip(p, shadows[i].pts)));
+      if (hit) lost[c.sec] += 0.5;
     });
-    if (hit){ shaded.push(t.ll); shadedKeys.push(t.key); }
+    // each diode section = 1/3 of the module; a half-cut half shaded ≈ half of that section
+    const f = (lost[0] + lost[1] + lost[2]) / 3;
+    if (f > 0){ shaded.push(t.ll); shadedKeys.push(t.key); fracs[t.key] = f; }
   });
-  return { shadows: shadows.map(s => s.pts.map(P.inv)), shaded, shadedKeys, total: targets.length, P };
+  const powerLost = targets.length ? Object.values(fracs).reduce((x, y) => x + y, 0) / targets.length : 0;
+  return { shadows: shadows.map(s => s.pts.map(P.inv)), shaded, shadedKeys, fracs, powerLost, total: targets.length, P };
 }
 
 // Sun path diagram (Cartesian: azimuth × elevation). Curves = 21st of each month, loops = clock hours (analemmas).
@@ -2296,7 +2315,7 @@ function renderSun(){
   map.getSource('sunRay').setData({ type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [O, end] } }] });
   if (!sunSt.marker){ const el = document.createElement('div'); el.className = 'sunMk'; el.textContent = '☀️'; sunSt.marker = new maplibregl.Marker({ element: el }).setLngLat(end).addTo(map); }
   else sunSt.marker.setLngLat(end);
-  const shadeTxt = sc.total ? `<b>${sc.shaded.length}</b> of ${sc.total} modules shaded` : 'No modules laid out yet';
+  const shadeTxt = sc.total ? `<b>${sc.shaded.length}</b> of ${sc.total} modules shaded · ≈ <b>${fmt(sc.powerLost * 100, 1)} %</b> of beam power lost` : 'No modules laid out yet';
   $('#sunInfo').innerHTML = `☀ Az <b>${Math.round(sun.az / D2R)}° ${compass(sun.az)}</b> · El <b>${elD.toFixed(1)}°</b> · ${times} · UTC${tz >= 0 ? '+' : ''}${tz}<br>${shadeTxt} · ${(project.obstacles || []).filter(o => +o.height > 0).length} obstacle(s) · ${project.areas.reduce((s, a) => s + (a.settings.parapets || []).filter(h => +h > 0).length, 0)} parapet edge(s)`;
   if ($('#sheet').classList.contains('open') && $('#sunCv')) drawSunChartIn();
 }
