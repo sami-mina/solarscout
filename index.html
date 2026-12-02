@@ -349,21 +349,21 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
 // Values taken from manufacturer datasheets / distributor listings (Nov 2026).
 // Always verify against the current datasheet revision. Import your own DB with the button in the app.
 const PANEL_DB_DEFAULT = [
-  {id:'jinko-jkm580n-72hl4-v', manufacturer:'Jinko Solar', model:'Tiger Neo JKM580N-72HL4-V', tech:'N-type TOPCon · monofacial',
-   pmax:580, vmp:42.37, imp:13.69, voc:51.02, isc:14.47, eff:22.45, length:2278, width:1134, thickness:30, weight:null,
-   tcPmax:-0.29, tcVoc:-0.25, tcIsc:0.045, cells:144, vmax:1500},
-  {id:'longi-lr5-72hth-580m', manufacturer:'LONGi', model:'Hi-MO 6 Explorer LR5-72HTH-580M', tech:'HPBC · monofacial',
-   pmax:580, vmp:44.06, imp:13.17, voc:52.21, isc:14.20, eff:22.5, length:2278, width:1134, thickness:35, weight:27.5,
-   tcPmax:-0.29, tcVoc:-0.23, tcIsc:0.05, cells:144, vmax:1500},
   {id:'longi-lr7-72hvh-645m', manufacturer:'LONGi', model:'Hi-MO X10 LR7-72HVH-645M', tech:'HPBC 2.0 · monofacial',
    pmax:645, vmp:44.46, imp:14.51, voc:53.80, isc:15.21, eff:23.9, length:2382, width:1134, thickness:30, weight:null,
    tcPmax:-0.26, tcVoc:-0.20, tcIsc:0.05, cells:144, vmax:1500},
   {id:'longi-lr7-72hvd-645m', manufacturer:'LONGi', model:'Hi-MO X10 LR7-72HVD-645M', tech:'HPBC 2.0 · bifacial dual glass',
    pmax:645, vmp:44.77, imp:14.41, voc:54.12, isc:15.06, eff:23.9, length:2382, width:1134, thickness:30, weight:null,
    tcPmax:-0.26, tcVoc:-0.20, tcIsc:0.05, cells:144, vmax:1500},
-  {id:'trina-tsm-440neg9r28', manufacturer:'Trina Solar', model:'Vertex S+ TSM-440NEG9R.28', tech:'N-type i-TOPCon · dual glass',
+  {hidden:true, id:'jinko-jkm580n-72hl4-v', manufacturer:'Jinko Solar', model:'Tiger Neo JKM580N-72HL4-V', tech:'N-type TOPCon · monofacial',
+   pmax:580, vmp:42.37, imp:13.69, voc:51.02, isc:14.47, eff:22.45, length:2278, width:1134, thickness:30, weight:null,
+   tcPmax:-0.29, tcVoc:-0.25, tcIsc:0.045, cells:144, vmax:1500},
+  {hidden:true, id:'longi-lr5-72hth-580m', manufacturer:'LONGi', model:'Hi-MO 6 Explorer LR5-72HTH-580M', tech:'HPBC · monofacial',
+   pmax:580, vmp:44.06, imp:13.17, voc:52.21, isc:14.20, eff:22.5, length:2278, width:1134, thickness:35, weight:27.5,
+   tcPmax:-0.29, tcVoc:-0.23, tcIsc:0.05, cells:144, vmax:1500},
+  {hidden:true, id:'trina-tsm-440neg9r28', manufacturer:'Trina Solar', model:'Vertex S+ TSM-440NEG9R.28', tech:'N-type i-TOPCon · dual glass',
    pmax:440, vmp:44.0, imp:10.01, voc:52.2, isc:10.67, eff:22.0, length:1762, width:1134, thickness:30, weight:21,
-   tcPmax:-0.30, tcVoc:-0.24, tcIsc:0.04, cells:144, vmax:1500},
+   tcPmax:-0.30, tcVoc:-0.24, tcIsc:0.04, cells:144, vmax:1500}
 ];
 
 // ---------------- Storage ----------------
@@ -667,6 +667,7 @@ function newProject(){
 }
 function defaultSettings(){
   const last = LS.get('solarscout.lastSettings', null);
+  if (last && panelById(last.panelId).hidden) delete last.panelId;
   return Object.assign({ panelId: PANEL_DB_DEFAULT[0].id, orientation: 'portrait', mount: 'flush', tilt: 15, rowGap: '', setback: 0.5, gap: 0.02, align: 'edge', customBearing: 90 }, last || {});
 }
 function areaById(id){ return project?.areas.find(a => a.id === id); }
@@ -1085,7 +1086,7 @@ function renderSheet(keepScroll){
   const P = makeProj(centroid(a.ring)), pts = a.ring.map(P.fwd);
   const A = areaM2(pts), per = perimeter(pts);
   const others = project.areas.length > 1 ? `<div class="seg" style="margin:10px 0 0" id="areaTabs">${project.areas.map(x => `<button data-a="${x.id}" class="${x.id === a.id ? 'on' : ''}">${esc(x.name)}</button>`).join('')}</div>` : '';
-  const mods = allPanels().map(p => `
+  const mods = allPanels().filter(p => !p.hidden || p.id === s.panelId).map(p => `
     <div class="mod ${p.id === s.panelId ? 'sel' : ''}" data-pid="${esc(p.id)}">
       <div class="top"><div class="radio"></div><div class="nm"><b>${esc(p.model)}</b><small>${esc(p.manufacturer)}${p.tech ? ' · ' + esc(p.tech) : ''}${p.user ? ' · imported' : ''}</small></div><div class="w">${p.pmax}<small> W</small></div></div>
       <div class="ds">
