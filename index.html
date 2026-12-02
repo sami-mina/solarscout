@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.5 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.6 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -647,6 +647,8 @@ function computeLayout(ring, panel, s, opts = {}){
   // pitched roof (flush mount only): rows follow the contour lines, module depth is foreshortened in plan
   const pitch = s.mount !== 'tilted' ? Math.max(0, Math.min(75, Number(s.pitch) || 0)) * D2R : 0;
   const slopeAz = pitch > 0 ? (Number(s.slopeAz) || 0) * D2R : null;   // compass direction the roof faces (downslope)
+  // Flush with a different module tilt (tilt-up / low-tilt kit): rows still follow the roof, modules raised at the back
+  const kit = s.mount === 'flush' && s.flushTilt !== '' && s.flushTilt != null && !isNaN(+s.flushTilt) && Math.abs(+s.flushTilt * D2R - pitch) > 0.5 * D2R;
   // candidate row directions
   let angles = [];
   if (pitch > 0) angles = [(((-slopeAz) % Math.PI) + Math.PI) % Math.PI];
@@ -668,14 +670,15 @@ function computeLayout(ring, panel, s, opts = {}){
     else { const ok = angles.filter(a => Math.abs((((a % Math.PI) + Math.PI) % Math.PI) - Math.PI / 2) <= 30 * D2R); angles = ok.length ? ok : [Math.PI / 2]; }
   }
   // Tilted rows must face the equator: keep only directions within 30° of East–West
-  if (s.mount === 'tilted' && s.align !== 'custom'){
+  if ((s.mount === 'tilted' || (kit && pitch === 0)) && s.align !== 'custom'){
     const ok = angles.filter(a => { const d = Math.abs(((a % Math.PI) + Math.PI) % Math.PI); return Math.min(d, Math.PI - d) <= 30 * D2R; });
     angles = ok.length ? ok : [0];
   }
   const Lm = panel.length / 1000, Wm = panel.width / 1000;
-  const tilt = s.mount === 'tilted' || ew ? (Number(s.tilt) || 0) * D2R : pitch;
+  const tilt = s.mount === 'tilted' || ew ? (Number(s.tilt) || 0) * D2R : kit ? Math.max(0, +s.flushTilt) * D2R : pitch;
+  const rel = kit ? Math.abs(tilt - pitch) : 0;    // angle between modules and the roof plane
   const gx = Math.max(0, Number(s.gap) || 0);
-  const customGap = ((s.mount === 'tilted' || ew) && s.rowGap !== '' && s.rowGap != null) ? Math.max(0, Number(s.rowGap)) : null;
+  const customGap = ((s.mount === 'tilted' || ew || kit) && s.rowGap !== '' && s.rowGap != null) ? Math.max(0, Number(s.rowGap)) : null;
   // Structured (table / walkway / East–West) layout?
   const K = Math.max(1, Math.min(4, Math.round(+s.tableRows || 1))), TL = Math.max(0, Math.round(+s.tableLen || 0));
   const walkRows = Math.max(0, Math.round(+s.walkRows || 0)), walkCols = Math.max(0, Math.round(+s.walkCols || 0)), walkW = Math.max(0, +(s.walkW ?? 0.6));
@@ -694,7 +697,7 @@ function computeLayout(ring, panel, s, opts = {}){
     const dims = orient => {
       const along = orient === 'landscape' ? Lm : Wm, slope = orient === 'landscape' ? Wm : Lm;
       const depth = slope * Math.cos(tilt);
-      const autoGap = s.mount === 'tilted' ? shadowAlong(slope * Math.sin(tilt), winSuns, faceAz + Math.PI) : gx;
+      const autoGap = s.mount === 'tilted' ? shadowAlong(slope * Math.sin(tilt), winSuns, faceAz + Math.PI) : kit ? shadowAlong(slope * Math.sin(rel), winSuns, faceAz + Math.PI) * Math.cos(pitch) : gx;
       const rowGap = customGap != null ? customGap : Math.max(autoGap, gx);
       return { along, depth, rowGap, autoGap, pitch: depth + rowGap, tag: orient === 'landscape' ? 'L' : 'P' };
     };
@@ -716,6 +719,7 @@ function computeLayout(ring, panel, s, opts = {}){
         let autoGap;
         if (ew) autoGap = Math.max(shadowAlong(hTop, winSuns, cand[0]), shadowAlong(hTop, winSuns, cand[1]), Math.max(0, +(s.ewAisle ?? 0.3)));
         else if (s.mount === 'tilted') autoGap = shadowAlong(hTop, winSuns, faceAz + Math.PI);
+        else if (kit) autoGap = shadowAlong((K * slope + (K - 1) * gx) * Math.sin(rel), winSuns, faceAz + Math.PI) * Math.cos(pitch);
         else autoGap = gx;
         const rowGap = customGap != null ? customGap : Math.max(autoGap, gx);
         const cfg = { along, sd, K, gx, ew, ridge, Dk, unitD, pitch: unitD + rowGap, TL, tGap: Math.max(0, +(s.tableGap ?? 0.3)), walkRows, walkCols, walkW,
@@ -749,7 +753,7 @@ function computeLayout(ring, panel, s, opts = {}){
       faceAz2: best.faceAz2 != null ? ((best.faceAz2 % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) : null,
       count: n, portrait: n - nL, landscape: nL, primary: best.pri,
       kwp: n * panel.pmax / 1000, roofArea: roofA, trueArea: roofA / Math.cos(pitch),
-      roofPitch: pitch / D2R, tilt: tilt / D2R, ang: best.ang, gap: gx, along: best.A.along, depth: best.A.depth,
+      roofPitch: pitch / D2R, tilt: tilt / D2R, kitRel: rel / D2R, ang: best.ang, gap: gx, along: best.A.along, depth: best.A.depth,
       moduleArea: n * Lm * Wm,
       weight: panel.weight ? n * panel.weight : null,
       rowBearing: ((90 - ang * 180 / Math.PI) % 180 + 180) % 180,
@@ -1386,7 +1390,12 @@ function renderSheet(keepScroll){
         <div><div class="inpLbl">Row gap (empty = auto)</div>${num('rowGap', s.rowGap, 'm', 'auto')}</div>
       </div>
       <div class="note">${s.mount === 'ew' ? `East–West: back-to-back pairs (ridge running roughly N–S), faces look East and West. Auto gap between pairs: no shading during the step-4 window, at least the min aisle below.` : `Auto row gap: no row-to-row shading during the window of step 4 (${mdLabel(project.shade.md)}, ${hLabel(Math.min(project.shade.from, project.shade.to))}–${hLabel(Math.max(project.shade.from, project.shade.to))}). Rows face ${lat0(a) >= 0 ? 'south' : 'north'}.`}${+s.pitch > 0 ? ' Racks ignore the roof pitch.' : ''}</div>
-      ${s.mount === 'ew' ? `<div class="grid2" style="margin-top:10px"><div><div class="inpLbl">Ridge gap (top)</div>${num('ridgeGap', s.ridgeGap ?? 0.1, 'm')}</div><div><div class="inpLbl">Min aisle between pairs</div>${num('ewAisle', s.ewAisle ?? 0.3, 'm')}</div></div>` : ''}` : `<div class="note">${+s.pitch > 0 ? `Flush on a ${s.pitch}° roof facing ${compass((+s.slopeAz || 0) * D2R)}.` : 'Flush on a flat roof (0° tilt).'} No row-to-row gap.</div>`}
+      ${s.mount === 'ew' ? `<div class="grid2" style="margin-top:10px"><div><div class="inpLbl">Ridge gap (top)</div>${num('ridgeGap', s.ridgeGap ?? 0.1, 'm')}</div><div><div class="inpLbl">Min aisle between pairs</div>${num('ewAisle', s.ewAisle ?? 0.3, 'm')}</div></div>` : ''}` : `
+      <div class="grid2" style="margin-top:12px">
+        <div><div class="inpLbl">Module tilt (empty = same as roof)</div>${num('flushTilt', s.flushTilt ?? '', '°', String(+s.pitch || 0))}</div>
+        <div><div class="inpLbl">Row gap (empty = auto)</div>${num('rowGap', s.rowGap, 'm', 'auto')}</div>
+      </div>
+      <div class="note">${+s.pitch > 0 ? `Roof ${s.pitch}° facing ${compass((+s.slopeAz || 0) * D2R)}.` : 'Flat roof.'} ${s.flushTilt !== '' && s.flushTilt != null && +s.flushTilt !== (+s.pitch || 0) ? `Modules at <b style="color:var(--txt)">${s.flushTilt}°</b> (${+s.flushTilt > (+s.pitch || 0) ? 'tilt-up' : 'tilt-down'} kit, ${fmt(Math.abs(+s.flushTilt - (+s.pitch || 0)), 0)}° from the roof): rows keep a gap so they don't shade each other during the step-4 window.` : 'Modules lie in the roof plane — no row gap.'}</div>`}
     <h4>Table format</h4>
     <span class="lbl2">Module orientation</span>
     ${seg('orientation', [['portrait', 'Portrait'], ['landscape', 'Landscape'], ['auto', 'Best of both']], s.orientation)}
@@ -1434,7 +1443,7 @@ function renderSheet(keepScroll){
     <h4>Design inputs</h4>
     <div class="note" style="font-size:12.5px;line-height:1.7;margin:0">
       <b style="color:var(--txt)">Module</b> ${esc(pnl.model)} · ${pnl.pmax} W<br>
-      <b style="color:var(--txt)">Mounting</b> ${s.mount === 'tilted' ? `tilted rows ${s.tilt}°` : s.mount === 'ew' ? `East–West ${s.tilt}°` : +s.pitch > 0 ? `flush, ${s.pitch}° roof` : 'flush, flat roof'} · ${+s.tableRows > 1 ? s.tableRows + '× ' : ''}${s.orientation}${+s.tableLen ? ' · tables of ' + s.tableLen : ''}${+s.walkRows || +s.walkCols ? ' · walkways' : ''}<br>
+      <b style="color:var(--txt)">Mounting</b> ${s.mount === 'tilted' ? `tilted rows ${s.tilt}°` : s.mount === 'ew' ? `East–West ${s.tilt}°` : (+s.pitch > 0 ? `flush, ${s.pitch}° roof` : 'flush, flat roof') + (s.flushTilt !== '' && s.flushTilt != null ? `, modules ${s.flushTilt}°` : '')} · ${+s.tableRows > 1 ? s.tableRows + '× ' : ''}${s.orientation}${+s.tableLen ? ' · tables of ' + s.tableLen : ''}${+s.walkRows || +s.walkCols ? ' · walkways' : ''}<br>
       <b style="color:var(--txt)">Shading rule</b> ${ruleLabel()}<br>
       <b style="color:var(--txt)">Obstacles</b> ${(project.obstacles || []).length} · parapet edges ${(s.parapets || []).filter(h => +h > 0).length}</div>
     <button class="btn-primary go-btn" id="runLayout">
@@ -1488,7 +1497,7 @@ function renderSheet(keepScroll){
       changed(); return; }
     if (i.dataset.num === 'slopeAz'){ const x = +v; if (!isNaN(x)){ s.slopeAz = ((x % 360) + 360) % 360; s.slopeEdge = null; } changed(); return; }
     if (/^sb\d+$/.test(i.dataset.num)){ const k = +i.dataset.num.slice(2); s.setbacks = a.ring.map((_, j) => (s.setbacks || [])[j] ?? ''); s.setbacks[k] = v === '' || isNaN(+v) ? '' : Math.max(0, +v); changed(); return; }
-    if (/^par\d+$/.test(i.dataset.num)){ const k = +i.dataset.num.slice(3); s.parapets = a.ring.map((_, j) => (s.parapets || [])[j] || 0); s.parapets[k] = isNaN(+v) ? 0 : +v; changed(); return; } s[i.dataset.num] = (i.dataset.num === 'rowGap' && v === '') ? '' : (isNaN(+v) ? s[i.dataset.num] : +v); changed(); });
+    if (/^par\d+$/.test(i.dataset.num)){ const k = +i.dataset.num.slice(3); s.parapets = a.ring.map((_, j) => (s.parapets || [])[j] || 0); s.parapets[k] = isNaN(+v) ? 0 : +v; changed(); return; } s[i.dataset.num] = ((i.dataset.num === 'rowGap' || i.dataset.num === 'flushTilt') && v === '') ? '' : (isNaN(+v) ? s[i.dataset.num] : +v); changed(); });
   if ($('#importDb')) $('#importDb').onclick = () => $('#fileIn').click();
   $('#renArea').onclick = async () => { const nm = await modal({ title: 'Rename area', input: a.name, ok: 'Rename' }); if (nm){ a.name = nm; markDirty(); renderSheet(true); } };
   if ($('#editShape')) $('#editShape').onclick = () => startEdit('area', a.id);
@@ -1499,7 +1508,7 @@ function renderSheet(keepScroll){
   if ($('#clearSb')) $('#clearSb').onclick = () => { s.setbacks = []; changed(); };
   if ($('#runLayout')) $('#runLayout').onclick = () => runLayout(a, true);
   function changed(){
-    const { parapets, setbacks, pitch, slopeAz, slopeEdge, ...rest } = s; LS.set('solarscout.lastSettings', rest);
+    const { parapets, setbacks, pitch, slopeAz, slopeEdge, flushTilt, ...rest } = s; LS.set('solarscout.lastSettings', rest);
     if (a.manual && a.modules?.length) toast('Layout re-distributed — manual module edits were replaced');
     a.manual = false;
     renderAll();
@@ -2080,7 +2089,7 @@ function areaLosses(a){
 }
 // One PVWatts call per array (East–West areas = two arrays)
 function pvwArrays(a){
-  const st = a.stats, s = a.settings, kwp = st.kwp, tilt = s.mount === 'flush' ? (+s.pitch || 0) : (+s.tilt || 0);
+  const st = a.stats, s = a.settings, kwp = st.kwp, tilt = s.mount === 'flush' ? (st.tilt != null ? Math.round(st.tilt * 10) / 10 : (+s.pitch || 0)) : (+s.tilt || 0);
   const az = d => Math.round(((d / D2R) % 360 + 360) % 360);
   const gcr = Math.max(0.05, Math.min(0.95, st.pitch ? ((st.depth || 1) * (st.stack || 1)) / st.pitch : 0.4));
   const inv = a.elec && invById(a.elec.invId), nInv = a.strings?.nInv || 1;
@@ -2238,6 +2247,7 @@ function areaPlane(a){
   const s = a.settings, lat = centroid(a.ring)[1], eq = lat >= 0 ? Math.PI : 0;
   if (s.mount === 'tilted') return { tilt: (Number(s.tilt) || 0) * D2R, az: a.stats?.faceAz ?? eq };
   if (s.mount === 'ew') return { tilt: 0, az: eq };   // E + W faces ≈ horizontal for weighting
+  if (s.mount === 'flush' && s.flushTilt !== '' && s.flushTilt != null && !isNaN(+s.flushTilt)) return { tilt: (+s.flushTilt) * D2R, az: +s.pitch > 0 ? (Number(s.slopeAz) || 0) * D2R : (a.stats?.faceAz ?? eq) };
   if (+s.pitch > 0) return { tilt: (+s.pitch) * D2R, az: (Number(s.slopeAz) || 0) * D2R };
   return { tilt: 0, az: eq };
 }
@@ -2439,8 +2449,9 @@ function sunScene(sun, O){
       const p = ring[i], q = ring[(i + 1) % ring.length], v = vec(h);
       shadows.push({ pts: [p, q, add(q, v), add(p, v)], src: 'p' });
     });
-    const tilt = (Number(st.tilt) || 0) * D2R;
-    const tilted = (st.mount === 'tilted' || st.mount === 'ew') && tilt > 0 && a.stats && a.stats.faceAz != null;
+    const kitRel = st.mount === 'flush' ? (a.stats?.kitRel || 0) * D2R : 0;
+    const tilt = st.mount === 'flush' ? kitRel : (Number(st.tilt) || 0) * D2R;
+    const tilted = (st.mount === 'tilted' || st.mount === 'ew' || kitRel > 0) && tilt > 0 && a.stats && a.stats.faceAz != null;
     const pnl = panelById(st.panelId), Lm = pnl.length / 1000, Wm = pnl.width / 1000;
     (a.modules || []).forEach((m, mi) => {
       const q = m.map(P.fwd), key = ai + ':' + mi, o = (a.orients || [])[mi] || 'P', lv = (a.levels || [])[mi] || 0;
