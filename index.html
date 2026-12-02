@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v0.6 · Guided design path · flexible shading rule · annual shade map · check</div>
+  <div class="ver">v0.7 · Guided design path · shading rule & shade map · tables, East–West, walkways</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -574,6 +574,59 @@ function fillPass(rp, edges, vsb, bb, along, depth, gx, pitch, placed, clearY, z
   }
   return best;
 }
+// Structured fill: tables of K stacked modules × L along the row, aligned rows, walkways, East–West pairs
+function structuredFill(rp, edges, vsb, bb, zones, okR, cfg, tries){
+  const valid = (x0, y0, x1, y1) => {
+    const cs = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    for (const p of cs){ if (!pip(p, rp)) return false; for (const e of edges) if (e[2] > 0 && distSeg(p, e[0], e[1]) < e[2] - 1e-6) return false; }
+    for (let j = 0; j < rp.length; j++){ const v = rp[j], m = vsb[j]; if (v[0] > x0 - m && v[0] < x1 + m && v[1] > y0 - m && v[1] < y1 + m) return false; }
+    for (const z of zones){
+      if (x1 < z.bb.x0 - z.c || x0 > z.bb.x1 + z.c || y1 < z.bb.y0 - z.c || y0 > z.bb.y1 + z.c) continue;
+      const d = polyDist(cs, z.pts); if (d < z.c - 1e-6 || (z.c === 0 && d === 0)) return false;
+    }
+    if (okR){ const nx = Math.max(3, Math.ceil((x1 - x0) / 0.6)), ny = Math.max(3, Math.ceil((y1 - y0) / 0.6));
+      for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) if (!okR(x0 + (x1 - x0) * (i + 0.5) / nx, y0 + (y1 - y0) * (j + 0.5) / ny)) return false; }
+    return true;
+  };
+  const { along, gx, K, sd, ew, ridge, Dk, unitD, pitch, TL, tGap, walkRows, walkCols, walkW, Lmin, step, tag } = cfg;
+  const unitLen = L => L * along + (L - 1) * gx;
+  const U = TL > 0 ? unitLen(TL) + tGap : along + gx;                 // one table (or one module column) along the row
+  const blockW = walkCols > 0 ? walkCols * U - (TL > 0 ? tGap : gx) : Infinity;
+  const inAisle = x => walkCols > 0 && ((x - bb.minX) % (blockW + walkW)) > blockW - 1e-9;
+  const nextAisle = x => walkCols > 0 ? bb.minX + Math.floor((x - bb.minX) / (blockW + walkW)) * (blockW + walkW) + blockW : Infinity;
+  let best = { rects: [], tables: 0 };
+  for (let t = 0; t < tries; t++){
+    const rects = []; let tables = 0, row = 0;
+    let y = bb.minY + pitch * t / tries;
+    while (y + unitD <= bb.maxY + 1e-9){
+      let x = bb.minX;
+      while (x + along <= bb.maxX + 1e-9){
+        if (inAisle(x)){ x = nextAisle(x) + walkW; continue; }
+        const lim = nextAisle(x);
+        let placed = 0;
+        const Lmax = TL > 0 ? TL : 1;
+        for (let L = Lmax; L >= (TL > 0 ? Lmin : 1); L--){
+          const w = unitLen(L); if (x + w > lim + 1e-9 || x + w > bb.maxX + 1e-9) continue;
+          if (valid(x, y, x + w, y + unitD)){ placed = L; break; }
+        }
+        if (!placed){ x += step; continue; }
+        tables++;
+        for (let side = 0; side < (ew ? 2 : 1); side++){
+          const by = y + side * (Dk + ridge);
+          for (let j = 0; j < K; j++) for (let i = 0; i < placed; i++){
+            const x0 = x + i * (along + gx), y0 = by + (ew && side === 0 ? (K - 1 - j) : j) * (sd + gx);
+            rects.push({ x0, y0, x1: x0 + along, y1: y0 + sd, o: tag, f: ew ? (side === 0 ? 'A' : 'B') : 'A', lv: j });
+          }
+        }
+        x += unitLen(placed) + (TL > 0 ? tGap : gx);
+      }
+      row++;
+      y += pitch + (walkRows > 0 && row % walkRows === 0 ? walkW : 0);
+    }
+    if (rects.length > best.rects.length) best = { rects, tables };
+  }
+  return best;
+}
 // Main layout engine
 // s: area settings; opts: { obstacles:[{ring,height,clearance}], shadeWin: hours either side of noon }
 function computeLayout(ring, panel, s, opts = {}){
@@ -606,15 +659,25 @@ function computeLayout(ring, panel, s, opts = {}){
     });
     angles = angles.slice(0, 6);
   }
+  const ew = s.mount === 'ew';
+  // East–West: ridges run (roughly) North–South so the two faces look East and West
+  if (ew && s.align !== 'custom'){
+    if (s.align === 'ew') angles = [Math.PI / 2];
+    else { const ok = angles.filter(a => Math.abs((((a % Math.PI) + Math.PI) % Math.PI) - Math.PI / 2) <= 30 * D2R); angles = ok.length ? ok : [Math.PI / 2]; }
+  }
   // Tilted rows must face the equator: keep only directions within 30° of East–West
   if (s.mount === 'tilted' && s.align !== 'custom'){
     const ok = angles.filter(a => { const d = Math.abs(((a % Math.PI) + Math.PI) % Math.PI); return Math.min(d, Math.PI - d) <= 30 * D2R; });
     angles = ok.length ? ok : [0];
   }
   const Lm = panel.length / 1000, Wm = panel.width / 1000;
-  const tilt = s.mount === 'tilted' ? (Number(s.tilt) || 0) * D2R : pitch;
+  const tilt = s.mount === 'tilted' || ew ? (Number(s.tilt) || 0) * D2R : pitch;
   const gx = Math.max(0, Number(s.gap) || 0);
-  const customGap = (s.mount === 'tilted' && s.rowGap !== '' && s.rowGap != null) ? Math.max(0, Number(s.rowGap)) : null;
+  const customGap = ((s.mount === 'tilted' || ew) && s.rowGap !== '' && s.rowGap != null) ? Math.max(0, Number(s.rowGap)) : null;
+  // Structured (table / walkway / East–West) layout?
+  const K = Math.max(1, Math.min(4, Math.round(+s.tableRows || 1))), TL = Math.max(0, Math.round(+s.tableLen || 0));
+  const walkRows = Math.max(0, Math.round(+s.walkRows || 0)), walkCols = Math.max(0, Math.round(+s.walkCols || 0)), walkW = Math.max(0, +(s.walkW ?? 0.6));
+  const structured = ew || K > 1 || TL > 0 || walkRows > 0 || walkCols > 0;
   const primaries = s.orientation === 'auto' ? ['portrait', 'landscape'] : [s.orientation === 'landscape' ? 'landscape' : 'portrait'];
   const fillGaps = s.fillGaps !== false;
   const big = roofA >= 3000, huge = roofA >= 30000;
@@ -642,6 +705,25 @@ function computeLayout(ring, panel, s, opts = {}){
     const b = bboxOf(rp), bb = { minX: b.x0, maxX: b.x1, minY: b.y0, maxY: b.y1 };
     const ca = Math.cos(ang), sa = Math.sin(ang);
     const okR = opts.shadeOk ? (x, y) => opts.shadeOk(x * ca - y * sa, x * sa + y * ca) : null;
+    if (structured){
+      for (const pri of primaries){
+        const along = pri === 'landscape' ? Lm : Wm, slope = pri === 'landscape' ? Wm : Lm, sd = slope * Math.cos(tilt);
+        const Dk = K * sd + (K - 1) * gx, hTop = (K * slope + (K - 1) * gx) * Math.sin(tilt);
+        const ridge = Math.max(0, +(s.ridgeGap ?? 0.1));
+        const unitD = ew ? 2 * Dk + ridge : Dk;
+        let autoGap;
+        if (ew) autoGap = Math.max(shadowAlong(hTop, winSuns, cand[0]), shadowAlong(hTop, winSuns, cand[1]), Math.max(0, +(s.ewAisle ?? 0.3)));
+        else if (s.mount === 'tilted') autoGap = shadowAlong(hTop, winSuns, faceAz + Math.PI);
+        else autoGap = gx;
+        const rowGap = customGap != null ? customGap : Math.max(autoGap, gx);
+        const cfg = { along, sd, K, gx, ew, ridge, Dk, unitD, pitch: unitD + rowGap, TL, tGap: Math.max(0, +(s.tableGap ?? 0.3)), walkRows, walkCols, walkW,
+          Lmin: s.partial === false ? Math.max(1, TL) : 1, step, tag: pri === 'landscape' ? 'L' : 'P' };
+        const res = structuredFill(rp, edges, vsb, bb, zones, okR, cfg, tries);
+        if (!best || res.rects.length > best.rects.length)
+          best = { ang, rects: res.rects, nSec: 0, A: { along, depth: sd, autoGap, pitch: cfg.pitch, rowGap }, pri, faceAz: ew ? cand[0] : faceAz, faceAz2: ew ? cand[1] : null, tables: TL > 0 || ew ? res.tables : null, K };
+      }
+      continue;
+    }
     for (const pri of primaries){
       const A = dims(pri), B = dims(pri === 'portrait' ? 'landscape' : 'portrait');
       const r1 = fillPass(rp, edges, vsb, bb, A.along, A.depth, gx, A.pitch, [], 0, zones, tries, step, A.tag, okR);
@@ -656,13 +738,16 @@ function computeLayout(ring, panel, s, opts = {}){
   const r7 = v => Math.round(v * 1e7) / 1e7;
   const modules = best.rects.map(r => [[r.x0, r.y0], [r.x1, r.y0], [r.x1, r.y1], [r.x0, r.y1]].map(q => back(q).map(r7)));
   const orients = best.rects.map(r => r.o);
+  const faces = best.rects.map(r => r.f || 'A'), levels = best.rects.map(r => r.lv || 0);
   const n = modules.length, nL = orients.filter(t => t === 'L').length;
   return {
-    modules, orients,
+    modules, orients, faces, levels,
     stats: {
+      tables: best.tables ?? null, stack: best.K || 1, mount: s.mount,
+      faceAz2: best.faceAz2 != null ? ((best.faceAz2 % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) : null,
       count: n, portrait: n - nL, landscape: nL, primary: best.pri,
       kwp: n * panel.pmax / 1000, roofArea: roofA, trueArea: roofA / Math.cos(pitch),
-      pitch: pitch / D2R, tilt: tilt / D2R, ang: best.ang, gap: gx, along: best.A.along, depth: best.A.depth,
+      roofPitch: pitch / D2R, tilt: tilt / D2R, ang: best.ang, gap: gx, along: best.A.along, depth: best.A.depth,
       moduleArea: n * Lm * Wm,
       weight: panel.weight ? n * panel.weight : null,
       rowBearing: ((90 - ang * 180 / Math.PI) % 180 + 180) % 180,
@@ -1277,24 +1362,40 @@ function renderSheet(keepScroll){
     <div class="note">Parapets are part of the roof. How much their shadow pushes the panels back is decided by the shading rule in step 4.</div>`;
   }
   if (step === 'mount'){
+    const TL = +s.tableLen || 0, K = +s.tableRows || 1, structured = s.mount === 'ew' || K > 1 || TL > 0 || +s.walkRows > 0 || +s.walkCols > 0;
+    const fmtName = `${K}${s.orientation === 'landscape' ? 'L' : s.orientation === 'auto' ? 'P/L' : 'P'}${TL ? ' × ' + TL : ''}`;
     body = `
     <h4>Mounting system</h4>
-    ${seg('mount', [['flush', 'Flush (roof plane)'], ['tilted', 'Tilted rows']], s.mount)}
-    ${s.mount === 'tilted' ? `
+    ${seg('mount', [['flush', 'Flush'], ['tilted', 'Tilted rows'], ['ew', 'East–West']], s.mount)}
+    ${s.mount !== 'flush' ? `
       <div class="grid2" style="margin-top:12px">
         <div><div class="inpLbl">Tilt</div>${num('tilt', s.tilt, '°')}</div>
-        <div><div class="inpLbl">Row gap (empty = auto)</div>${num('rowGap', s.rowGap, 'm', 'auto ' + autoGap.toFixed(2))}</div>
+        <div><div class="inpLbl">Row gap (empty = auto)</div>${num('rowGap', s.rowGap, 'm', 'auto')}</div>
       </div>
-      <div class="note">Auto row gap: no row-to-row shading during the window of step 4 (${mdLabel(project.shade.md)}, ${hLabel(Math.min(project.shade.from, project.shade.to))}–${hLabel(Math.max(project.shade.from, project.shade.to))}). Rows face ${lat0(a) >= 0 ? 'south' : 'north'}.${+s.pitch > 0 ? ' Tilted rows ignore the roof pitch.' : ''}</div>` : `<div class="note">${+s.pitch > 0 ? `Flush on a ${s.pitch}° roof facing ${compass((+s.slopeAz || 0) * D2R)}.` : 'Flush on a flat roof (0° tilt).'} No row-to-row gap.</div>`}
+      <div class="note">${s.mount === 'ew' ? `East–West: back-to-back pairs (ridge running roughly N–S), faces look East and West. Auto gap between pairs: no shading during the step-4 window, at least the min aisle below.` : `Auto row gap: no row-to-row shading during the window of step 4 (${mdLabel(project.shade.md)}, ${hLabel(Math.min(project.shade.from, project.shade.to))}–${hLabel(Math.max(project.shade.from, project.shade.to))}). Rows face ${lat0(a) >= 0 ? 'south' : 'north'}.`}${+s.pitch > 0 ? ' Racks ignore the roof pitch.' : ''}</div>
+      ${s.mount === 'ew' ? `<div class="grid2" style="margin-top:10px"><div><div class="inpLbl">Ridge gap (top)</div>${num('ridgeGap', s.ridgeGap ?? 0.1, 'm')}</div><div><div class="inpLbl">Min aisle between pairs</div>${num('ewAisle', s.ewAisle ?? 0.3, 'm')}</div></div>` : ''}` : `<div class="note">${+s.pitch > 0 ? `Flush on a ${s.pitch}° roof facing ${compass((+s.slopeAz || 0) * D2R)}.` : 'Flush on a flat roof (0° tilt).'} No row-to-row gap.</div>`}
+    <h4>Table format</h4>
     <span class="lbl2">Module orientation</span>
     ${seg('orientation', [['portrait', 'Portrait'], ['landscape', 'Landscape'], ['auto', 'Best of both']], s.orientation)}
-    <span class="lbl2">Fill leftover space with the other orientation</span>
-    ${seg('fillGaps', [['on', 'On'], ['off', 'Off']], s.fillGaps === false ? 'off' : 'on')}
-    ${+s.pitch > 0 && s.mount !== 'tilted' ? '' : `<span class="lbl2">Row direction</span>
-    ${seg('align', [['edge', 'Best roof edge'], ['ew', 'East–West'], ['custom', 'Custom']], s.align)}
-    ${s.align === 'custom' ? `<div style="margin-top:10px"><div class="inpLbl">Row azimuth (0 = N, 90 = E)</div>${num('customBearing', s.customBearing, '°')}</div>` : ''}`}
-    <div class="grid2" style="margin-top:12px"><div><div class="inpLbl">Gap between modules</div>${num('gap', s.gap, 'm')}</div><div></div></div>
-    <div class="next"><span style="font-size:20px">🧱</span><div>Coming next: 2P / 3L tables, East–West dual tilt and walkways.</div></div>`;
+    <span class="lbl2">Modules stacked up the slope (table height)</span>
+    ${seg('tableRows', [['1', '1'], ['2', '2'], ['3', '3'], ['4', '4']], String(K))}
+    <div class="grid2" style="margin-top:12px">
+      <div><div class="inpLbl">Modules per table (0 = continuous)</div>${num('tableLen', TL || '', 'pcs', '0')}</div>
+      <div><div class="inpLbl">Gap between tables</div>${num('tableGap', s.tableGap ?? 0.3, 'm')}</div>
+    </div>
+    ${TL ? `<span class="lbl2">Shorter tables at row ends / near obstacles</span>${seg('partial', [['on', 'Allow'], ['off', 'Full tables only']], s.partial === false ? 'off' : 'on')}` : ''}
+    <h4>Walkways</h4>
+    <div class="grid2">
+      <div><div class="inpLbl">Every N rows (0 = none)</div>${num('walkRows', s.walkRows || '', 'rows', '0')}</div>
+      <div><div class="inpLbl">Every N ${TL ? 'tables' : 'modules'} (0 = none)</div>${num('walkCols', s.walkCols || '', 'pcs', '0')}</div>
+    </div>
+    <div class="grid2" style="margin-top:10px"><div><div class="inpLbl">Walkway width</div>${num('walkW', s.walkW ?? 0.6, 'm')}</div><div><div class="inpLbl">Gap between modules</div>${num('gap', s.gap, 'm')}</div></div>
+    <div class="note">Walkways are aligned across the whole roof (maintenance and cleaning access). Obstacle access paths: use each obstacle's clearance (step 3).</div>
+    ${structured ? `<div class="note">Format: <b style="color:var(--txt)">${fmtName}</b>${s.mount === 'ew' ? ' per face' : ''} — rows are kept aligned; leftover-space fill is off in table mode.</div>` : `<span class="lbl2">Fill leftover space with the other orientation</span>
+    ${seg('fillGaps', [['on', 'On'], ['off', 'Off']], s.fillGaps === false ? 'off' : 'on')}`}
+    ${+s.pitch > 0 && s.mount === 'flush' ? '' : `<span class="lbl2">Row direction</span>
+    ${seg('align', [['edge', 'Best roof edge'], ['ew', s.mount === 'ew' ? 'North–South ridges' : 'East–West rows'], ['custom', 'Custom']], s.align)}
+    ${s.align === 'custom' ? `<div style="margin-top:10px"><div class="inpLbl">Row azimuth (0 = N, 90 = E)</div>${num('customBearing', s.customBearing, '°')}</div>` : ''}`}`;
   }
   if (step === 'module'){
     const mods = allPanels().filter(p => !p.hidden || p.id === s.panelId).map(p => `
@@ -1320,7 +1421,7 @@ function renderSheet(keepScroll){
     <h4>Design inputs</h4>
     <div class="note" style="font-size:12.5px;line-height:1.7;margin:0">
       <b style="color:var(--txt)">Module</b> ${esc(pnl.model)} · ${pnl.pmax} W<br>
-      <b style="color:var(--txt)">Mounting</b> ${s.mount === 'tilted' ? `tilted rows ${s.tilt}°` : +s.pitch > 0 ? `flush, ${s.pitch}° roof` : 'flush, flat roof'} · ${s.orientation}${s.fillGaps === false ? '' : ' + fill'}<br>
+      <b style="color:var(--txt)">Mounting</b> ${s.mount === 'tilted' ? `tilted rows ${s.tilt}°` : s.mount === 'ew' ? `East–West ${s.tilt}°` : +s.pitch > 0 ? `flush, ${s.pitch}° roof` : 'flush, flat roof'} · ${+s.tableRows > 1 ? s.tableRows + '× ' : ''}${s.orientation}${+s.tableLen ? ' · tables of ' + s.tableLen : ''}${+s.walkRows || +s.walkCols ? ' · walkways' : ''}<br>
       <b style="color:var(--txt)">Shading rule</b> ${ruleLabel()}<br>
       <b style="color:var(--txt)">Obstacles</b> ${(project.obstacles || []).length} · parapet edges ${(s.parapets || []).filter(h => +h > 0).length}</div>
     <button class="btn-primary go-btn" id="runLayout">
@@ -1333,9 +1434,9 @@ function renderSheet(keepScroll){
         <div class="stat"><b>${fmt(st.kwp, 2)}</b><small>kWp DC</small></div>
         <div class="stat"><b>${fmt(st.moduleArea / (st.trueArea || st.roofArea) * 100, 0)}%</b><small>roof covered</small></div>
         <div class="stat"><b>${fmt(st.moduleArea, 0)} m²</b><small>module area</small></div>
-        <div class="stat"><b>${st.faceAz != null ? Math.round(st.faceAz / D2R) + '° ' + compass(st.faceAz) : fmt(st.rowBearing, 0) + '°'}</b><small>${st.faceAz != null ? 'modules face · tilt ' + fmt(st.tilt || 0, 0) + '°' : 'row azimuth'}</small></div>
+        <div class="stat"><b>${st.faceAz2 != null ? compass(st.faceAz) + ' / ' + compass(st.faceAz2) : st.faceAz != null ? Math.round(st.faceAz / D2R) + '° ' + compass(st.faceAz) : fmt(st.rowBearing, 0) + '°'}</b><small>${st.faceAz != null ? 'modules face · tilt ' + fmt(st.tilt || 0, 0) + '°' : 'row azimuth'}</small></div>
         <div class="stat"><b>${st.weight ? fmt(st.weight / 1000, 2) + ' t' : '—'}</b><small>module weight</small></div>
-        <div class="stat" style="grid-column:span 3"><b style="font-size:14px">${st.portrait ?? st.count} portrait · ${st.landscape ?? 0} landscape</b><small>${st.directionsTried || 1} row direction(s) tested${st.pitch > 0 || s.mount === 'tilted' ? '' : ''} · lighter blue = landscape fill</small></div>
+        <div class="stat" style="grid-column:span 3"><b style="font-size:14px">${st.portrait ?? st.count} portrait · ${st.landscape ?? 0} landscape${st.tables != null ? ` · ${st.tables} table(s)` : ''}</b><small>${st.directionsTried || 1} row direction(s) tested${st.pitch > 0 || s.mount === 'tilted' ? '' : ''} · lighter blue = landscape fill</small></div>
       </div>
       <div class="rowBtns"><button class="sbtn" id="editMods">✋ Add / remove modules</button></div>` : ''}`;
   }
@@ -1362,7 +1463,11 @@ function renderSheet(keepScroll){
   };
   sh.querySelectorAll('#areaTabs [data-a]').forEach(b => b.onclick = () => { selectedAreaId = b.dataset.a; renderSheet(); renderAll(); });
   sh.querySelectorAll('.mod').forEach(m => m.onclick = () => { s.panelId = m.dataset.pid; changed(); });
-  sh.querySelectorAll('[data-seg]').forEach(g => g.querySelectorAll('button').forEach(b => b.onclick = () => { const k = g.dataset.seg; s[k] = k === 'fillGaps' ? b.dataset.v === 'on' : b.dataset.v; changed(); }));
+  sh.querySelectorAll('[data-seg]').forEach(g => g.querySelectorAll('button').forEach(b => b.onclick = () => { const k = g.dataset.seg, v = b.dataset.v;
+    if (k === 'fillGaps' || k === 'partial') s[k] = v === 'on';
+    else if (k === 'tableRows') s[k] = +v;
+    else { if (k === 'mount' && v === 'ew' && (+s.tilt > 15 || !s.tilt)) s.tilt = 10; if (k === 'mount' && v === 'tilted' && s.mount === 'ew') s.tilt = 15; s[k] = v; }
+    changed(); }));
   sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const v = i.value.trim().replace(',', '.');
     if (i.dataset.num === 'parapetAll'){ const x = +v; if (!isNaN(x)) { s.parapets = a.ring.map(() => x); changed(); } return; }
     if (i.dataset.num === 'pitch'){ const x = Math.max(0, Math.min(75, +v || 0)); s.pitch = x;
@@ -1392,14 +1497,14 @@ function runLayout(a, announce){
   setTimeout(() => {
     const t0 = performance.now();
     const res = computeLayout(a.ring, pnl, a.settings, layoutOpts(a));
-    a.modules = res.modules; a.orients = res.orients; a.stats = res.stats; a.manual = false; a.strings = null;
+    a.modules = res.modules; a.orients = res.orients; a.faces = res.faces; a.levels = res.levels; a.stats = res.stats; a.manual = false; a.strings = null;
     markDirty(); renderAll(); renderSheet(true);
     if (announce) toast(res.stats.count ? `${res.stats.count} × ${pnl.pmax} W = ${fmt(res.stats.kwp, 2)} kWp (${Math.round(performance.now() - t0)} ms)` : 'No module fits — reduce setback or check the outline');
   }, 30);
 }
 
 function relayoutAll(){
-  project.areas.forEach(a => { if (a.modules?.length){ const r = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = r.modules; a.orients = r.orients; a.stats = r.stats; a.manual = false; a.strings = null; } });
+  project.areas.forEach(a => { if (a.modules?.length){ const r = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = r.modules; a.orients = r.orients; a.faces = r.faces; a.levels = r.levels; a.stats = r.stats; a.manual = false; a.strings = null; } });
 }
 // ---------------- Obstacle sheet ----------------
 function openObstacle(id){
@@ -1500,7 +1605,7 @@ function edCommit(){
     // ring size changed → per-edge parapets no longer line up
     if (a.settings.parapets && a.settings.parapets.length !== r.length) a.settings.parapets = r.map((_, j) => a.settings.parapets[j] || 0);
     if (a.settings.slopeEdge != null && a.settings.slopeEdge >= r.length) a.settings.slopeEdge = null;
-    if (a.modules?.length) { const res = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = res.modules; a.orients = res.orients; a.stats = res.stats; a.manual = false; a.strings = null; }
+    if (a.modules?.length) { const res = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = res.modules; a.orients = res.orients; a.faces = res.faces; a.levels = res.levels; a.stats = res.stats; a.manual = false; a.strings = null; }
   } else relayoutAll();
   markDirty(); buildHandles(); renderAll(); edInfo();
 }
@@ -1532,7 +1637,7 @@ function meBar(){
   $('#editStat').textContent = `${a.modules.length} mod · ${fmt(a.stats.kwp, 2)} kWp`;
   $('#editBtns').innerHTML = `<button id="mOr">${me.orient === 'L' ? '▭ Landscape' : '▯ Portrait'}</button><button id="mUndo" ${me.hist.length ? '' : 'disabled'}>Undo</button><button class="go" id="mDone">Done</button>`;
   $('#mOr').onclick = () => { me.orient = me.orient === 'L' ? 'P' : 'L'; meBar(); };
-  $('#mUndo').onclick = () => { const h = me.hist.pop(); if (!h) return; a.modules = h.m; a.orients = h.o; recalcStats(a); markDirty(); renderAll(); meBar(); };
+  $('#mUndo').onclick = () => { const h = me.hist.pop(); if (!h) return; a.modules = h.m; a.orients = h.o; a.faces = h.f; a.levels = h.l; recalcStats(a); markDirty(); renderAll(); meBar(); };
   $('#mDone').onclick = () => exitEdit();
 }
 function recalcStats(a){
@@ -1542,12 +1647,12 @@ function recalcStats(a){
 }
 function meClick(e){
   const a = areaById(ed.id); if (!a) return;
-  const save = () => me.hist.push({ m: a.modules.map(m => m.map(q => q.slice())), o: (a.orients || []).slice() });
+  const save = () => me.hist.push({ m: a.modules.map(m => m.map(q => q.slice())), o: (a.orients || []).slice(), f: (a.faces || []).slice(), l: (a.levels || []).slice() });
   const ll = [e.lngLat.lng, e.lngLat.lat];
   const i = a.modules.findIndex(m => pip(ll, m));
   if (i >= 0){
     save();
-    a.modules.splice(i, 1); (a.orients || []).splice(i, 1);
+    a.modules.splice(i, 1); (a.orients || []).splice(i, 1); (a.faces || []).splice(i, 1); (a.levels || []).splice(i, 1);
     recalcStats(a); markDirty(); renderAll(); meBar(); return;
   }
   if (!pip(ll, a.ring)) return toast('Tap inside this roof area');
@@ -1571,7 +1676,7 @@ function meClick(e){
   if (a.modules.some(m => overlaps(shrink, m.map(P.fwd)))) return toast('Overlaps an existing module');
   save();
   a.modules.push(rect.map(P.inv).map(q => q.map(v => Math.round(v * 1e7) / 1e7)));
-  a.orients = a.orients || []; a.orients.push(me.orient);
+  a.orients = a.orients || []; a.orients.push(me.orient); (a.faces = a.faces || []).push('A'); (a.levels = a.levels || []).push(0);
   recalcStats(a); markDirty(); renderAll(); meBar();
 }
 // EDIT-END ============================================================
@@ -1832,6 +1937,7 @@ function ruleLabel(r){
 function areaPlane(a){
   const s = a.settings, lat = centroid(a.ring)[1], eq = lat >= 0 ? Math.PI : 0;
   if (s.mount === 'tilted') return { tilt: (Number(s.tilt) || 0) * D2R, az: a.stats?.faceAz ?? eq };
+  if (s.mount === 'ew') return { tilt: 0, az: eq };   // E + W faces ≈ horizontal for weighting
   if (+s.pitch > 0) return { tilt: (+s.pitch) * D2R, az: (Number(s.slopeAz) || 0) * D2R };
   return { tilt: 0, az: eq };
 }
@@ -2011,15 +2117,16 @@ function sunScene(sun, O){
       shadows.push({ pts: [p, q, add(q, v), add(p, v)], src: 'p' });
     });
     const tilt = (Number(st.tilt) || 0) * D2R;
-    const tilted = st.mount === 'tilted' && tilt > 0 && a.stats && a.stats.faceAz != null;
+    const tilted = (st.mount === 'tilted' || st.mount === 'ew') && tilt > 0 && a.stats && a.stats.faceAz != null;
     const pnl = panelById(st.panelId), Lm = pnl.length / 1000, Wm = pnl.width / 1000;
     (a.modules || []).forEach((m, mi) => {
       const q = m.map(P.fwd), key = ai + ':' + mi;
       if (!tilted){ targets.push({ pts: q, key, ll: m }); return; }
-      const back = a.stats.faceAz + Math.PI; let hi = 0, bd = 9;
+      const fz = (a.faces || [])[mi] === 'B' && a.stats.faceAz2 != null ? a.stats.faceAz2 : a.stats.faceAz;
+      const back = fz + Math.PI; let hi = 0, bd = 9;
       edgeNormals(q).forEach((n, i) => { const d = Math.abs(Math.atan2(Math.sin(n - back), Math.cos(n - back))); if (d < bd){ bd = d; hi = i; } });
       const A = q[hi], B = q[(hi + 1) % 4], C = q[(hi + 2) % 4], D = q[(hi + 3) % 4];
-      const v = vec(((a.orients || [])[mi] === 'L' ? Wm : Lm) * Math.sin(tilt));
+      const v = vec(((a.orients || [])[mi] === 'L' ? Wm : Lm) * ((a.levels || [])[mi] + 1 || 1) * Math.sin(tilt));
       shadows.push({ pts: convexHull([C, D, add(A, v), add(B, v)]), src: key });
       const ux = D[0] - C[0], uy = D[1] - C[1], len = Math.hypot(ux, uy) || 1, f = Math.min(0.03, len / 4) / len;
       targets.push({ pts: [[C[0] + ux * f, C[1] + uy * f], [D[0] - ux * f, D[1] - uy * f]], key, ll: m });
@@ -2145,7 +2252,7 @@ function enterSun(){
   if (!project || !sunSite()) return toast('First find the site: search or use your location');
   exitDraw(true); closeSheet(); mode = 'sun'; selectedObsId = null;
   // older tilted layouts don't know which way they face — recompute once
-  project.areas.forEach(a => { if (a.modules?.length && a.settings.mount === 'tilted' && a.stats && a.stats.faceAz == null){ const r = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = r.modules; a.orients = r.orients; a.stats = r.stats; } });
+  project.areas.forEach(a => { if (a.modules?.length && a.settings.mount === 'tilted' && a.stats && a.stats.faceAz == null){ const r = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = r.modules; a.orients = r.orients; a.faces = r.faces; a.levels = r.levels; a.stats = r.stats; } });
   if (!sunSt.date) sunSt.date = todayStr();
   const O = sunSite(), tz = sunTz(O), now = new Date();
   // start at the site's current clock time if the sun is up, else at solar noon
