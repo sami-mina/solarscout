@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v0.9 · Guided design · shading · tables & East–West · strings · DC/AC cabling</div>
+  <div class="ver">v1.0 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -1034,7 +1034,7 @@ $('#btnGps').onclick = () => {
 const STEPS = [
   { n: 1, k: 'site', t: 'Site' }, { n: 2, k: 'roof', t: 'Roof' }, { n: 3, k: 'obst', t: 'Obstacles' }, { n: 4, k: 'shade', t: 'Shading' },
   { n: 5, k: 'mount', t: 'Mounting' }, { n: 6, k: 'module', t: 'Module' }, { n: 7, k: 'layout', t: 'Layout' }, { n: 8, k: 'check', t: 'Check' },
-  { n: 9, k: 'elec', t: 'Strings' }, { n: 10, k: 'cable', t: 'Cabling' }, { n: 11, k: 'results', t: 'Results', locked: true }
+  { n: 9, k: 'elec', t: 'Strings' }, { n: 10, k: 'cable', t: 'Cabling' }, { n: 11, k: 'results', t: 'Results' }
 ];
 let curStep = 'site', viewCheck = false;
 const lat0 = a => centroid(a.ring)[1];
@@ -1051,6 +1051,7 @@ function stepDone(k){
     case 'layout': return p.areas.some(a => a.modules?.length);
     case 'check': return !!p.check && p.areas.every(a => !a.modules?.length || p.check.areas?.[a.id]?.sig === sigOf(a));
     case 'elec': return p.areas.some(a => a.strings?.list?.length);
+    case 'results': return p.areas.some(a => a.yield && a.modules?.length);
     case 'cable': return !!v.cable || p.areas.some(a => a.cab && !a.cab.auto && a.strings);
   }
   return false;
@@ -1068,7 +1069,7 @@ function openStep(n){
   if (mode === 'draw') exitDraw(true);
   viewCheck = st.k === 'check'; viewCab = st.k === 'cable';
   curStep = st.k;
-  const needArea = ['roof', 'mount', 'module', 'layout', 'check', 'elec', 'cable'].includes(st.k);
+  const needArea = ['roof', 'mount', 'module', 'layout', 'check', 'elec', 'cable', 'results'].includes(st.k);
   if (st.k !== 'site' && !project.location && map.getZoom() < 15){ toast('Step 1 first: find the site'); return openStep(1); }
   if (needArea && !project.areas.length){ toast('Draw the roof outline first'); curStep = 'roof'; return startDraw('roof'); }
   if (st.k === 'site') return openSite();
@@ -1077,6 +1078,7 @@ function openStep(n){
   if (st.k === 'check') return openCheck();
   if (st.k === 'elec') return openElec();
   if (st.k === 'cable') return openCabling();
+  if (st.k === 'results') return openResults();
   if (!areaById(selectedAreaId)) selectedAreaId = project.areas[project.areas.length - 1].id;
   selectedObsId = null; renderSheet(); $('#sheet').classList.add('open'); renderAll();
 }
@@ -2045,6 +2047,172 @@ function openCabling(id){
 }
 let placeFor = null;
 // CABLE-END ===========================================================
+
+// RESULTS-START =======================================================
+// Yield from NREL PVWatts V8 (free API key, stored only on this device); results are saved in the project.
+const K_NREL = 'solarscout.nrelKey';
+const PVW_HOSTS = ['https://developer.nrel.gov', 'https://developer.nlr.gov'];
+const LOSS_DEF = { soiling: 2, mismatch: 2, connections: 0.5, lid: 1.5, nameplate: 1, availability: 1, age: 0 };
+function resProject(){
+  project.res = Object.assign({ dataset: 'nsrdb', invEff: 97, losses: { ...LOSS_DEF }, useCheck: true }, project.res || {});
+  project.fin = Object.assign({ tariff: '', costWp: '', capex: '', om: 1, deg: 0.4, esc: 0, years: 25, disc: 8 }, project.fin || {});
+  return project.res;
+}
+// DC + AC cable losses (energy) from step 10; ≈ voltage drop at Imp × 0.6 (cables carry less than Imp most hours)
+function cableLossPct(a){ const c = calcCabling(a); if (!c) return 0; const dc = c.strings.reduce((x, s) => x + s.vd, 0) / c.strings.length; return 0.6 * (dc + c.vdac); }
+function areaLosses(a){
+  const R = resProject(), L = { ...R.losses };
+  const ck = project.check?.areas?.[a.id];
+  L.shading = R.useCheck && ck && ck.sig === sigOf(a) ? +ck.mean.toFixed(2) : 0;
+  L.wiring = +cableLossPct(a).toFixed(2);
+  const total = (1 - Object.values(L).reduce((p, v) => p * (1 - (+v || 0) / 100), 1)) * 100;
+  return { L, total };
+}
+// One PVWatts call per array (East–West areas = two arrays)
+function pvwArrays(a){
+  const st = a.stats, s = a.settings, kwp = st.kwp, tilt = s.mount === 'flush' ? (+s.pitch || 0) : (+s.tilt || 0);
+  const az = d => Math.round(((d / D2R) % 360 + 360) % 360);
+  const gcr = Math.max(0.05, Math.min(0.95, st.pitch ? ((st.depth || 1) * (st.stack || 1)) / st.pitch : 0.4));
+  const inv = a.elec && invById(a.elec.invId), nInv = a.strings?.nInv || 1;
+  const dcac = inv ? Math.max(0.5, Math.min(2, kwp / (nInv * inv.pac))) : 1.2;
+  const base = { array_type: s.mount === 'flush' ? 1 : 0, tilt, gcr: +gcr.toFixed(2), dc_ac_ratio: +dcac.toFixed(2) };
+  if (s.mount === 'ew' && st.faceAz2 != null){
+    const nA = (a.faces || []).filter(f => f !== 'B').length, frac = a.modules.length ? nA / a.modules.length : 0.5;
+    return [{ ...base, system_capacity: +(kwp * frac).toFixed(3), azimuth: az(st.faceAz), part: compass(st.faceAz) + ' face' }, { ...base, system_capacity: +(kwp * (1 - frac)).toFixed(3), azimuth: az(st.faceAz2), part: compass(st.faceAz2) + ' face' }];
+  }
+  const faceAz = +s.pitch > 0 && s.mount === 'flush' ? (+s.slopeAz || 0) * D2R : st.faceAz ?? Math.PI;
+  return [{ ...base, system_capacity: +kwp.toFixed(3), azimuth: tilt === 0 ? 180 : az(faceAz), part: 'array' }];
+}
+async function callPVWatts(params){
+  const key = (LS.get(K_NREL, '') || '').trim() || 'DEMO_KEY';
+  const q = new URLSearchParams({ api_key: key, timeframe: 'monthly', radius: '0', ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])) });
+  let lastErr = null;
+  for (const h of PVW_HOSTS){
+    try{
+      const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 25000);
+      const r = await fetch(`${h}/api/pvwatts/v8.json?${q}`, { signal: ctl.signal }); clearTimeout(to);
+      const js = await r.json().catch(() => null);
+      if (!r.ok || !js || (js.errors && js.errors.length)) { lastErr = (js && (js.errors?.join('; ') || js.error?.message)) || `HTTP ${r.status}`; if (r.status >= 400 && r.status < 500) break; continue; }
+      return js;
+    }catch(e){ lastErr = e.name === 'AbortError' ? 'timeout' : (e.message || 'network error (blocked or offline)'); }
+  }
+  throw new Error(lastErr || 'PVWatts unavailable');
+}
+async function runYield(done){
+  const R = resProject(), O = sunSite(), areas = project.areas.filter(a => a.modules?.length);
+  for (const a of areas){
+    const { L, total } = areaLosses(a), p = panelById(a.settings.panelId);
+    const arrs = pvwArrays(a), out = [];
+    for (const ar of arrs){
+      const { part, ...prm } = ar;
+      if (prm.system_capacity <= 0) continue;
+      const js = await callPVWatts({ ...prm, lat: centroid(a.ring)[1].toFixed(5), lon: centroid(a.ring)[0].toFixed(5), losses: total.toFixed(2),
+        module_type: (p.eff || 0) >= 20 ? 1 : 0, inv_eff: R.invEff, dataset: R.dataset });
+      out.push({ part, prm, o: js.outputs, station: js.station_info });
+    }
+    const monthly = Array.from({ length: 12 }, (_, m) => out.reduce((x, r) => x + (r.o.ac_monthly?.[m] || 0), 0));
+    const poa = Array.from({ length: 12 }, (_, m) => out.reduce((x, r) => x + (r.o.poa_monthly?.[m] || 0) * r.prm.system_capacity, 0) / Math.max(1e-9, out.reduce((x, r) => x + r.prm.system_capacity, 0)));
+    const st = out[0]?.station || {};
+    a.yield = { src: 'pvwatts', at: Date.now(), sig: sigOf(a), kwp: a.stats.kwp, monthly, poa, losses: L, lossTotal: total, arrays: out.map(r => ({ part: r.part, ...r.prm, annual: r.o.ac_annual })),
+      station: { city: st.city, country: st.country, lat: st.lat, lon: st.lon, distance: st.distance, source: st.weather_data_source || st.solar_resource_file } };
+  }
+  markDirty(); done && done();
+}
+function yieldTotals(){
+  const areas = project.areas.filter(a => a.yield && a.modules?.length);
+  const kwp = areas.reduce((x, a) => x + (a.yield.kwp || a.stats.kwp), 0);
+  const monthly = Array.from({ length: 12 }, (_, m) => areas.reduce((x, a) => x + (a.yield.monthly[m] || 0), 0));
+  const annual = monthly.reduce((x, y) => x + y, 0);
+  const poaY = areas.reduce((x, a) => x + (a.yield.poa || []).reduce((p, q) => p + q, 0) * (a.yield.kwp || 0), 0) / Math.max(1e-9, kwp);
+  return { areas, kwp, monthly, annual, spec: kwp ? annual / kwp : 0, pr: poaY > 0 && kwp ? annual / (kwp * poaY) : null, poaY };
+}
+function finCalc(T){
+  const F = project.fin, tariff = +F.tariff || 0;
+  const capex = F.capex !== '' && +F.capex > 0 ? +F.capex : (+F.costWp || 0) * T.kwp * 1000;
+  const N = Math.max(1, Math.round(+F.years || 25)), om = capex * (+F.om || 0) / 100, r = (+F.disc || 0) / 100;
+  let cum = -capex, payback = null, npv = -capex, eSum = 0, costSum = capex; const flows = [];
+  for (let n = 1; n <= N; n++){
+    const E = T.annual * Math.pow(1 - (+F.deg || 0) / 100, n - 1), price = tariff * Math.pow(1 + (+F.esc || 0) / 100, n - 1);
+    const cf = E * price - om, prev = cum; cum += cf; eSum += E; costSum += om; npv += cf / Math.pow(1 + r, n);
+    if (payback == null && cum >= 0 && cf > 0) payback = n - 1 + (-prev) / cf;
+    flows.push({ n, E, cf, cum });
+  }
+  return { capex, tariff, payback, npv, lcoe: eSum ? costSum / eSum : null, total: cum + capex, flows, N, ok: capex > 0 && tariff > 0 };
+}
+function barsSVG(vals, color, unit){
+  const W = 330, H = 70, mx = Math.max(1, ...vals), bw = W / vals.length;
+  return `<svg viewBox="0 0 ${W} ${H + 18}" style="width:100%;height:auto;margin-top:8px">${vals.map((v, i) => { const h = v / mx * H; return `<rect x="${i * bw + 3}" y="${H - h}" width="${bw - 6}" height="${h}" rx="3" fill="${color}"><title>${MON3[i]}: ${fmt(v, 0)} ${unit}</title></rect><text x="${i * bw + bw / 2}" y="${H + 13}" font-size="9" fill="#9AA3C7" text-anchor="middle">${MON3[i][0]}</text>`; }).join('')}</svg>`;
+}
+function cumSVG(flows, capex){
+  const W = 330, H = 110, vals = [-capex, ...flows.map(f => f.cum)], mn = Math.min(0, ...vals), mx = Math.max(1, ...vals);
+  const X = i => i / (vals.length - 1) * W, Y = v => H - (v - mn) / (mx - mn) * H;
+  return `<svg viewBox="0 0 ${W} ${H + 16}" style="width:100%;height:auto;margin-top:8px"><line x1="0" x2="${W}" y1="${Y(0)}" y2="${Y(0)}" stroke="rgba(255,255,255,.25)" stroke-dasharray="3 3"/><polyline fill="none" stroke="#2EE6A8" stroke-width="2.5" points="${vals.map((v, i) => `${X(i)},${Y(v)}`).join(' ')}"/><text x="0" y="${H + 13}" font-size="9" fill="#9AA3C7">year 0</text><text x="${W}" y="${H + 13}" font-size="9" fill="#9AA3C7" text-anchor="end">year ${vals.length - 1}</text></svg>`;
+}
+function openResults(){
+  const R = resProject(), F = project.fin, T = yieldTotals(), fc = T.annual ? finCalc(T) : null;
+  const areas = project.areas.filter(a => a.modules?.length);
+  const stale = areas.some(a => !a.yield || a.yield.sig !== sigOf(a));
+  const key = LS.get(K_NREL, '') || '';
+  const lossRows = Object.entries(R.losses).map(([k, v]) => `<div><div class="inpLbl">${{ soiling: 'Soiling', mismatch: 'Mismatch', connections: 'Connections', lid: 'LID', nameplate: 'Nameplate', availability: 'Availability', age: 'Age' }[k] || k}</div>${num('L_' + k, v, '%')}</div>`).join('');
+  const a0 = areas[0], al = a0 ? areaLosses(a0) : null;
+  const st = areas.find(a => a.yield?.station)?.yield.station;
+  const sh = openSheetHtml(`${sheetHead(11, '📈 Results', 'Energy yield (PVWatts V8) and payback')}
+    <h4>① PVWatts</h4>
+    <div class="inpLbl">NREL API key (free · stored on this phone only · empty = DEMO_KEY)</div>
+    <div class="inp"><input id="nrelKey" type="password" autocomplete="off" value="${esc(key)}" placeholder="paste your key from developer.nrel.gov/signup"><span>🔑</span></div>
+    <span class="lbl2">Weather data</span>${seg('dataset', [['nsrdb', 'NSRDB (default)'], ['intl', 'International stations']], R.dataset)}
+    <div class="grid2" style="margin-top:10px"><div><div class="inpLbl">Inverter efficiency</div>${num('invEff', R.invEff, '%')}</div><div></div></div>
+    <span class="lbl2">System losses (shading and wiring come from steps 8 and 10)</span>
+    <div class="grid2">${lossRows}</div>
+    ${al ? `<div class="note">${esc(a0.name)}: shading ${fmt(al.L.shading, 2)} %${R.useCheck && !(project.check?.areas?.[a0.id]?.sig === sigOf(a0)) ? ' (run step 8 for the real value)' : ''} · wiring ${fmt(al.L.wiring, 2)} % → <b style="color:var(--txt)">total ${fmt(al.total, 1)} %</b> (combined multiplicatively, like PVWatts).</div>` : ''}
+    <button class="btn-primary go-btn" id="runY">${stale ? '▶ Calculate yield with PVWatts' : '↻ Recalculate'}</button>
+    <div class="note" id="yErr" style="color:var(--danger)"></div>
+    ${T.annual ? `
+    <h4>② Energy</h4>
+    <div class="stats">
+      <div class="stat"><b>${fmt(T.annual / 1000, 1)}</b><small>MWh / year</small></div>
+      <div class="stat"><b>${fmt(T.spec, 0)}</b><small>kWh/kWp/yr</small></div>
+      <div class="stat"><b>${T.pr != null ? fmt(T.pr * 100, 0) + ' %' : '—'}</b><small>perf. ratio</small></div>
+    </div>
+    ${barsSVG(T.monthly, '#FFB020', 'kWh')}
+    <div class="note">${T.areas.map(a => `${esc(a.name)}: ${fmt(a.yield.monthly.reduce((x, y) => x + y, 0), 0)} kWh · ${fmt(a.yield.kwp, 2)} kWp${a.yield.src === 'manual' ? ' · manual' : ` · ${a.yield.arrays.map(r => `${r.part} ${r.tilt}°/${r.azimuth}°`).join(', ')}`}${a.yield.sig !== sigOf(a) ? ' · <b style="color:var(--sun)">layout changed — recalculate</b>' : ''}`).join('<br>')}
+    ${st ? `<br>Weather: ${esc([st.city, st.country].filter(Boolean).join(', ') || 'station')} ${st.distance != null ? `(${fmt(st.distance / 1000, 0)} km)` : ''} ${st.source ? '· ' + esc(st.source) : ''}` : ''}</div>` : ''}
+    <details style="margin-top:12px"><summary class="lbl2" style="cursor:pointer">✍ Enter monthly kWh manually (if PVWatts is unreachable)</summary>
+      ${areas.map(a => `<div class="inpLbl" style="margin-top:8px">${esc(a.name)} — 12 values Jan→Dec, comma or space separated</div><div class="inp" style="height:auto;padding:6px 10px"><input data-man="${a.id}" placeholder="e.g. 4100 4600 6200 …" value="${a.yield?.src === 'manual' ? a.yield.monthly.map(v => Math.round(v)).join(' ') : ''}"></div>`).join('')}
+    </details>
+    <h4>③ Payback</h4>
+    <div class="grid2">
+      <div><div class="inpLbl">Energy value (tariff / diesel avoided)</div>${num('F_tariff', F.tariff, '$/kWh', 'e.g. 0.30')}</div>
+      <div><div class="inpLbl">Cost per Wp (or total below)</div>${num('F_costWp', F.costWp, '$/Wp', 'e.g. 0.55')}</div>
+      <div><div class="inpLbl">Total system cost (overrides)</div>${num('F_capex', F.capex, '$', T.kwp && +F.costWp ? fmt(+F.costWp * T.kwp * 1000, 0) : '')}</div>
+      <div><div class="inpLbl">O&M per year</div>${num('F_om', F.om, '% capex')}</div>
+      <div><div class="inpLbl">Degradation</div>${num('F_deg', F.deg, '%/yr')}</div>
+      <div><div class="inpLbl">Energy price escalation</div>${num('F_esc', F.esc, '%/yr')}</div>
+      <div><div class="inpLbl">Period</div>${num('F_years', F.years, 'yr')}</div>
+      <div><div class="inpLbl">Discount rate (NPV)</div>${num('F_disc', F.disc, '%')}</div>
+    </div>
+    ${fc && fc.ok ? `<div class="stats">
+      <div class="stat"><b>${fc.payback != null ? fmt(fc.payback, 1) + ' yr' : '> ' + fc.N}</b><small>simple payback</small></div>
+      <div class="stat"><b>$${fmt(fc.lcoe, 3)}</b><small>LCOE /kWh</small></div>
+      <div class="stat"><b>$${fmt(fc.npv / 1000, 1)}k</b><small>NPV @ ${F.disc} %</small></div>
+      <div class="stat" style="grid-column:span 3"><b style="font-size:14px">CAPEX $${fmt(fc.capex, 0)} · ${fc.N}-year net savings $${fmt(fc.total - fc.capex, 0)}</b><small>first-year savings $${fmt(fc.flows[0].cf, 0)} · cumulative cash flow below</small></div>
+    </div>${cumSVG(fc.flows, fc.capex)}` : `<div class="note">Enter the energy value and the cost to see payback, LCOE and NPV.</div>`}
+    ${navFooter(11)}`);
+  $('#nrelKey').onchange = e => { LS.set(K_NREL, e.target.value.trim()); toast('Key saved on this device'); };
+  sh.querySelectorAll('[data-seg="dataset"] button').forEach(b => b.onclick = () => { R.dataset = b.dataset.v; markDirty(); openResults(); });
+  sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const k = i.dataset.num, v = i.value.trim().replace(',', '.'), x = +v;
+    if (k.startsWith('L_')){ if (!isNaN(x)) R.losses[k.slice(2)] = Math.max(0, Math.min(99, x)); }
+    else if (k.startsWith('F_')){ F[k.slice(2)] = v === '' ? '' : isNaN(x) ? F[k.slice(2)] : x; }
+    else if (k === 'invEff' && !isNaN(x)) R.invEff = Math.max(90, Math.min(99.5, x));
+    markDirty(); openResults(); });
+  sh.querySelectorAll('[data-man]').forEach(i => i.onchange = () => { const a = areaById(i.dataset.man), v = i.value.split(/[\s,;]+/).map(Number).filter(x => !isNaN(x));
+    if (!v.length){ if (a.yield?.src === 'manual') delete a.yield; } else if (v.length !== 12) return toast('Enter exactly 12 values');
+    else a.yield = { src: 'manual', at: Date.now(), sig: sigOf(a), kwp: a.stats.kwp, monthly: v, poa: null, losses: null };
+    markDirty(); openResults(); });
+  $('#runY').onclick = () => { $('#runY').innerHTML = '<span class="spinner"></span> Asking PVWatts…'; $('#runY').disabled = true;
+    runYield(() => openResults()).catch(err => { $('#runY').disabled = false; $('#runY').textContent = '▶ Try again'; $('#yErr').textContent = 'PVWatts: ' + err.message + '. Check the key and connection, or enter monthly values manually below.'; }); };
+}
+// RESULTS-END =========================================================
 
 // SHADE-START =========================================================
 const MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
