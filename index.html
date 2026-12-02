@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.9 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.11 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -411,6 +411,42 @@ function modal({title, text='', input=null, ok='OK', cancel='Cancel', danger=fal
   });
 }
 
+function choice3({ title, text = '', a, b, cancel = 'Cancel' }){
+  return new Promise(res => {
+    const box = $('#mbox');
+    box.innerHTML = `<h3>${esc(title)}</h3>${text ? `<p>${esc(text)}</p>` : ''}
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <button id="c3a" class="btn-primary" style="height:48px;font-size:15px">${esc(a)}</button>
+        <button id="c3b" class="sbtn" style="height:46px;justify-content:center;font-size:14px">${esc(b)}</button>
+        <button id="c3c" class="sbtn" style="height:42px;justify-content:center;color:var(--muted)">${esc(cancel)}</button></div>`;
+    $('#modal').classList.add('show');
+    const close = v => { $('#modal').classList.remove('show'); res(v); };
+    $('#c3a').onclick = () => close('a'); $('#c3b').onclick = () => close('b'); $('#c3c').onclick = () => close(null);
+  });
+}
+// Polygon union (loaded on demand) — used to extend a roof outline around a module
+let _pcLoad = null;
+function loadPolyClip(){
+  if (window.polygonClipping) return Promise.resolve(window.polygonClipping);
+  return _pcLoad || (_pcLoad = new Promise((ok, ko) => { const sc = document.createElement('script'); sc.src = 'https://unpkg.com/polygon-clipping@0.15.7/dist/polygon-clipping.umd.min.js'; sc.onload = () => ok(window.polygonClipping); sc.onerror = () => { _pcLoad = null; ko(new Error('offline')); }; document.head.appendChild(sc); }));
+}
+async function extendArea(a, rectLL){
+  const pc = await loadPolyClip();
+  const close = r => [...r, r[0]];
+  const u = pc.union([close(a.ring)], [close(rectLL)]);
+  if (u.length !== 1) return false;   // module not touching the roof: nothing sensible to extend
+  const P = makeProj(centroid(a.ring)), area = r => areaM2(r.map(P.fwd));
+  const outer = u.map(poly => poly[0]).sort((x, y) => area(y) - area(x))[0].slice(0, -1);
+  // keep per-edge parapets / setbacks on edges that lie on an old edge
+  const old = a.ring.map(P.fwd), s = a.settings;
+  const mapEdge = (arr, def) => outer.map((p, i) => { const A = P.fwd(p), B = P.fwd(outer[(i + 1) % outer.length]);
+    for (let j = 0; j < old.length; j++){ const c = old[j], d = old[(j + 1) % old.length]; if (distSeg(A, c, d) < 0.05 && distSeg(B, c, d) < 0.05) return (arr || [])[j] ?? def; } return def; });
+  if (s.parapets?.length) s.parapets = mapEdge(s.parapets, 0);
+  if (s.setbacks?.length) s.setbacks = mapEdge(s.setbacks, '');
+  s.slopeEdge = null;
+  a.ring = outer.map(p => p.map(v => Math.round(v * 1e8) / 1e8));
+  return true;
+}
 // GEO-START ===========================================================
 // Local tangent-plane projection (metres) around an origin — accurate for roof/site scale
 function makeProj(o){
@@ -1683,7 +1719,7 @@ function meBar(){
   $('#editStat').textContent = `${a.modules.length} mod · ${fmt(a.stats.kwp, 2)} kWp`;
   $('#editBtns').innerHTML = `<button id="mOr">${me.orient === 'L' ? '▭ Landscape' : '▯ Portrait'}</button><button id="mUndo" ${me.hist.length ? '' : 'disabled'}>Undo</button><button class="go" id="mDone">Done</button>`;
   $('#mOr').onclick = () => { me.orient = me.orient === 'L' ? 'P' : 'L'; meBar(); };
-  $('#mUndo').onclick = () => { const h = me.hist.pop(); if (!h) return; a.modules = h.m; a.orients = h.o; a.faces = h.f; a.levels = h.l; recalcStats(a); markDirty(); renderAll(); meBar(); };
+  $('#mUndo').onclick = () => { const h = me.hist.pop(); if (!h) return; a.modules = h.m; a.orients = h.o; a.faces = h.f; a.levels = h.l; if (h.ring){ a.ring = h.ring; a.settings.parapets = h.par; a.settings.setbacks = h.sb; } recalcStats(a); markDirty(); renderAll(); meBar(); };
   $('#mDone').onclick = () => exitEdit();
 }
 function recalcStats(a){
@@ -1693,7 +1729,8 @@ function recalcStats(a){
 }
 function meClick(e){
   const a = areaById(ed.id); if (!a) return;
-  const save = () => me.hist.push({ m: a.modules.map(m => m.map(q => q.slice())), o: (a.orients || []).slice(), f: (a.faces || []).slice(), l: (a.levels || []).slice() });
+  const save = () => me.hist.push({ m: a.modules.map(m => m.map(q => q.slice())), o: (a.orients || []).slice(), f: (a.faces || []).slice(), l: (a.levels || []).slice(),
+    ring: a.ring.map(q => q.slice()), par: (a.settings.parapets || []).slice(), sb: (a.settings.setbacks || []).slice() });
   const ll = [e.lngLat.lng, e.lngLat.lat];
   const i = a.modules.findIndex(m => pip(ll, m));
   if (i >= 0){
@@ -1701,7 +1738,7 @@ function meClick(e){
     a.modules.splice(i, 1); (a.orients || []).splice(i, 1); (a.faces || []).splice(i, 1); (a.levels || []).splice(i, 1);
     recalcStats(a); markDirty(); renderAll(); meBar(); return;
   }
-  if (!pip(ll, a.ring)) return toast('Tap inside this roof area');
+  if (!pip(ll, a.ring)){ const PP = makeProj(centroid(a.ring)), q = PP.fwd(ll), rr = a.ring.map(PP.fwd); let d = Infinity; rr.forEach((p, i) => d = Math.min(d, distSeg(q, p, rr[(i + 1) % rr.length]))); if (d > 3) return toast('Tap inside this roof area or close to its edge'); }
   const st = a.stats, pnl = panelById(a.settings.panelId), Lm = pnl.length / 1000, Wm = pnl.width / 1000;
   const tilt = (st.tilt || 0) * D2R, along = me.orient === 'L' ? Lm : Wm, depth = (me.orient === 'L' ? Wm : Lm) * Math.cos(tilt);
   const ang = st.ang != null ? st.ang : (90 - st.rowBearing) * D2R, gx = st.gap != null ? st.gap : (Number(a.settings.gap) || 0);
@@ -1713,17 +1750,31 @@ function meClick(e){
   a.modules.forEach((m, i) => { if ((a.orients || [])[i] !== me.orient) return; const q = m.map(P.fwd).map(toR), cx = (q[0][0] + q[2][0]) / 2, cy = (q[0][1] + q[2][1]) / 2, d = Math.hypot(cx - rc[0], cy - rc[1]); if (d < bd){ bd = d; best = [cx, cy]; } });
   if (best && bd < 6){
     const px = along + gx, py = st.pitch || (depth + gx);
-    rc = [best[0] + Math.round((rc[0] - best[0]) / px) * px, best[1] + Math.round((rc[1] - best[1]) / py) * py];
+    const sx = best[0] + Math.round((rc[0] - best[0]) / px) * px, sy = best[1] + Math.round((rc[1] - best[1]) / py) * py;
+    // only nudge onto the grid — never jump to another row or column
+    rc = [Math.abs(sx - rc[0]) <= along / 2 ? sx : rc[0], Math.abs(sy - rc[1]) <= depth / 2 ? sy : rc[1]];
   }
   const rect = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([u, v]) => fromR([rc[0] + u * along / 2, rc[1] + v * depth / 2]));
   const ring = a.ring.map(P.fwd);
-  if (!rect.every(p => pip(p, ring))) return toast('Module would stick out of the roof');
   const cen = fromR(rc), shrink = rect.map(p => [p[0] + (cen[0] - p[0]) * 0.02, p[1] + (cen[1] - p[1]) * 0.02]);
   if (a.modules.some(m => overlaps(shrink, m.map(P.fwd)))) return toast('Overlaps an existing module');
-  save();
-  a.modules.push(rect.map(P.inv).map(q => q.map(v => Math.round(v * 1e7) / 1e7)));
-  a.orients = a.orients || []; a.orients.push(me.orient); (a.faces = a.faces || []).push('A'); (a.levels = a.levels || []).push(0);
-  recalcStats(a); markDirty(); renderAll(); meBar();
+  const rectLL = rect.map(P.inv).map(q => q.map(v => Math.round(v * 1e7) / 1e7));
+  const commit = () => {
+    a.modules.push(rectLL);
+    a.orients = a.orients || []; a.orients.push(me.orient); (a.faces = a.faces || []).push('A'); (a.levels = a.levels || []).push(0);
+    recalcStats(a); markDirty(); renderAll(); meBar();
+  };
+  if (rect.every(p => pip(p, ring))){ save(); return commit(); }
+  choice3({ title: 'Module outside the roof outline', text: 'This module sticks out of the drawn roof area. What do you want to do?', a: 'Extend the roof outline to include it', b: 'Add it, keep the outline as it is' })
+    .then(async c => {
+      if (!c) return;
+      save();
+      if (c === 'a'){
+        try { if (!(await extendArea(a, rectLL))) { me.hist.pop(); return toast('The module does not touch the roof outline — move it closer, or choose "keep the outline"'); } }
+        catch(e){ me.hist.pop(); return toast('Could not load the outline tool (offline?) — try "keep the outline"'); }
+        commit(); toast('Roof outline extended — check it in step 2');
+      } else { commit(); toast('Module added outside the outline'); }
+    });
 }
 // EDIT-END ============================================================
 
