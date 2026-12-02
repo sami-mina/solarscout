@@ -221,6 +221,11 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
 .mh:after{content:"+";width:18px;height:18px;border-radius:50%;background:rgba(11,16,38,.75);border:1.5px solid #FFD66B;color:#FFD66B;font-size:14px;font-weight:800;line-height:16px;text-align:center}
 .mini{display:flex;gap:6px}.mini button{flex:none!important;padding:0 12px}
 .rowBtns{display:flex;gap:8px;margin-top:12px}.rowBtns .sbtn{flex:1;justify-content:center;height:42px}
+.types.rule button.on{border-color:var(--sun);background:rgba(255,176,32,.14)}
+.stepTag{font-size:10.5px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:var(--sun);margin-bottom:3px}
+.navRow{display:flex;gap:10px;margin-top:22px;position:sticky;bottom:0;background:#10173A;padding:10px 0 4px}
+.navRow button{flex:1;height:48px;border-radius:14px;font-weight:700;font-size:14px;background:rgba(255,255,255,.08);border:1px solid var(--line)}
+.navRow .go{background:linear-gradient(95deg,#FFD66B,#FF8A3D);color:#1B0E00;border:0;flex:1.4}
 .spinner{width:18px;height:18px;border-radius:50%;border:2.5px solid rgba(255,255,255,.25);border-top-color:var(--sun);animation:spin .8s linear infinite}
 </style>
 </head>
@@ -251,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v0.5 · Remote: roof editing, pitched roofs, layout, shading, stringing</div>
+  <div class="ver">v0.6 · Guided design path · flexible shading rule · annual shade map · check</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -463,6 +468,25 @@ function sunPositions(lat, win){
   if (!out.length) out.push({ el: 10 * D2R, az: lat >= 0 ? Math.PI : 0 });
   return out;
 }
+// Flexible shading rule: { mode: 'window'|'annual'|'both'|'none', md: 'MM-DD', from, to (solar hours), maxLoss (%) }
+const DEFAULT_RULE = { mode: 'window', md: '12-21', from: 10, to: 14, maxLoss: 5 };
+function doyOf(md){ const [m, d] = String(md || '12-21').split('-').map(Number); return Math.round((Date.UTC(2026, (m || 12) - 1, d || 21) - Date.UTC(2026, 0, 1)) / 864e5) + 1; }
+function declination(doy){ return 23.45 * Math.sin(2 * Math.PI * (284 + doy) / 365) * D2R; }
+function sunAt(lat, dec, h){   // h = solar hours from noon
+  const phi = lat * D2R, H = h * 15 * D2R;
+  const el = Math.asin(Math.sin(phi) * Math.sin(dec) + Math.cos(phi) * Math.cos(dec) * Math.cos(H));
+  const azS = Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(phi) - Math.tan(dec) * Math.cos(phi));
+  return { el, az: Math.PI + azS };
+}
+// Sun positions inside the no-shade window of a rule (every 30 min, sun above 5°)
+function sunWindow(lat, rule){
+  const r = rule || DEFAULT_RULE, dec = declination(doyOf(r.md)), out = [];
+  const a = Math.min(+r.from, +r.to), b = Math.max(+r.from, +r.to);
+  for (let t = a; t <= b + 1e-9; t += 0.5){ const s = sunAt(lat, dec, t - 12); if (s.el >= 5 * D2R) out.push(s); }
+  if (!out.length){ const s = sunAt(lat, dec, 0); if (s.el > 2 * D2R) out.push(s); }
+  return out;
+}
+function legacyRule(win){ const w = Number(win) || 0; return { mode: 'window', md: '12-21', from: 12 - w, to: 12 + w, maxLoss: 5 }; }
 // Shadow length of height h, projected on compass direction dirAz (radians), worst case over the window
 function shadowAlong(h, suns, dirAz){
   let m = 0;
@@ -517,7 +541,7 @@ function obstacleZones(obstacles, P, suns){
   return zones;
 }
 // One fill pass in the rotated frame (rows along +x). edges: [a, b, setback]; zones: obstacle polygons (rotated)
-function fillPass(rp, edges, vsb, bb, along, depth, gx, pitch, placed, clearY, zones, tries, step, tag){
+function fillPass(rp, edges, vsb, bb, along, depth, gx, pitch, placed, clearY, zones, tries, step, tag, okR){
   const valid = (x0, y0, x1, y1) => {
     for (const o of placed)
       if (x0 < o.x1 + gx - 1e-9 && x1 > o.x0 - gx + 1e-9 && y0 < o.y1 + clearY - 1e-9 && y1 > o.y0 - clearY + 1e-9) return false;
@@ -531,6 +555,7 @@ function fillPass(rp, edges, vsb, bb, along, depth, gx, pitch, placed, clearY, z
       if (x1 < z.bb.x0 - z.c || x0 > z.bb.x1 + z.c || y1 < z.bb.y0 - z.c || y0 > z.bb.y1 + z.c) continue;
       if (polyDist(cs, z.pts) < z.c - 1e-6 || (z.c === 0 && polyDist(cs, z.pts) === 0)) return false;
     }
+    if (okR) for (const u of [0.08, 0.5, 0.92]) for (const v of [0.08, 0.5, 0.92]) if (!okR(x0 + (x1 - x0) * u, y0 + (y1 - y0) * v)) return false;
     return true;
   };
   let best = [];
@@ -555,8 +580,9 @@ function computeLayout(ring, panel, s, opts = {}){
   const o = centroid(ring), P = makeProj(o);
   const pts = ring.map(P.fwd);
   const roofA = areaM2(pts);
-  const win = opts.shadeWin != null ? Number(opts.shadeWin) : 0;
-  const suns = sunPositions(o[1], win);
+  const rule = opts.rule || legacyRule(opts.shadeWin);
+  const winSuns = sunWindow(o[1], rule);                                     // row-to-row spacing always uses the window
+  const suns = rule.mode === 'window' || rule.mode === 'both' ? winSuns : []; // obstacle / parapet shadow exclusion
   // per-edge setbacks: base + parapet shadow (inward) over the window
   const base = Math.max(0, Number(s.setback) || 0);
   const normals = edgeNormals(pts);
@@ -603,7 +629,7 @@ function computeLayout(ring, panel, s, opts = {}){
     const dims = orient => {
       const along = orient === 'landscape' ? Lm : Wm, slope = orient === 'landscape' ? Wm : Lm;
       const depth = slope * Math.cos(tilt);
-      const autoGap = s.mount === 'tilted' ? shadowAlong(slope * Math.sin(tilt), suns, faceAz + Math.PI) : gx;
+      const autoGap = s.mount === 'tilted' ? shadowAlong(slope * Math.sin(tilt), winSuns, faceAz + Math.PI) : gx;
       const rowGap = customGap != null ? customGap : Math.max(autoGap, gx);
       return { along, depth, rowGap, autoGap, pitch: depth + rowGap, tag: orient === 'landscape' ? 'L' : 'P' };
     };
@@ -614,10 +640,12 @@ function computeLayout(ring, panel, s, opts = {}){
     const vsb = rp.map((_, j) => Math.max(edgeSb[j], edgeSb[(j - 1 + rp.length) % rp.length]));
     const zones = zonesLocal.map(z => { const zp = z.pts.map(rot); return { pts: zp, c: z.c, bb: bboxOf(zp) }; });
     const b = bboxOf(rp), bb = { minX: b.x0, maxX: b.x1, minY: b.y0, maxY: b.y1 };
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const okR = opts.shadeOk ? (x, y) => opts.shadeOk(x * ca - y * sa, x * sa + y * ca) : null;
     for (const pri of primaries){
       const A = dims(pri), B = dims(pri === 'portrait' ? 'landscape' : 'portrait');
-      const r1 = fillPass(rp, edges, vsb, bb, A.along, A.depth, gx, A.pitch, [], 0, zones, tries, step, A.tag);
-      const r2 = fillGaps ? fillPass(rp, edges, vsb, bb, B.along, B.depth, gx, B.pitch, r1, Math.max(A.rowGap, B.rowGap), zones, huge ? 1 : 4, step, B.tag) : [];
+      const r1 = fillPass(rp, edges, vsb, bb, A.along, A.depth, gx, A.pitch, [], 0, zones, tries, step, A.tag, okR);
+      const r2 = fillGaps ? fillPass(rp, edges, vsb, bb, B.along, B.depth, gx, B.pitch, r1, Math.max(A.rowGap, B.rowGap), zones, huge ? 1 : 4, step, B.tag, okR) : [];
       const all = r1.concat(r2);
       if (!best || all.length > best.rects.length || (all.length === best.rects.length && r2.length < best.nSec))
         best = { ang, rects: all, nSec: r2.length, A, pri, faceAz };
@@ -645,10 +673,10 @@ function computeLayout(ring, panel, s, opts = {}){
   };
 }
 // Shadow hull of one obstacle, in lng/lat, for display
-function obstacleShadowLL(ob, lat, win){
+function obstacleShadowLL(ob, lat, rule){
   const h = Number(ob.height) || 0; if (h <= 0) return null;
   const P = makeProj(centroid(ob.ring)), body = ob.ring.map(P.fwd), pts = body.slice();
-  sunPositions(lat, win).forEach(s => { const L = h / Math.tan(s.el), v = [-Math.sin(s.az) * L, -Math.cos(s.az) * L]; body.forEach(p => pts.push([p[0] + v[0], p[1] + v[1]])); });
+  sunWindow(lat, typeof rule === 'object' ? rule : legacyRule(rule)).forEach(s => { const L = h / Math.tan(s.el), v = [-Math.sin(s.az) * L, -Math.cos(s.az) * L]; body.forEach(p => pts.push([p[0] + v[0], p[1] + v[1]])); });
   return convexHull(pts).map(P.inv);
 }
 function compass(rad){ const d = ((rad * 180 / Math.PI) % 360 + 360) % 360; return ['N','NE','E','SE','S','SW','W','NW'][Math.round(d / 45) % 8]; }
@@ -663,7 +691,7 @@ let draft = [];
 let map = null, mapReady = false, spinning = false, locMarker = null, edgeMarkers = [];
 
 function newProject(){
-  return { id: uid(), name: '', mode: 'remote', createdAt: Date.now(), updatedAt: Date.now(), location: null, camera: null, areas: [], obstacles: [], shadeWin: 2 };
+  return { id: uid(), name: '', mode: 'remote', createdAt: Date.now(), updatedAt: Date.now(), location: null, camera: null, areas: [], obstacles: [], shade: { ...DEFAULT_RULE }, visited: {} };
 }
 function defaultSettings(){
   const last = LS.get('solarscout.lastSettings', null);
@@ -825,8 +853,9 @@ function buildMap(){
   });
   map.on('load', () => {
     const empty = { type: 'FeatureCollection', features: [] };
-    ['areas', 'modules', 'draft', 'obstacles', 'obsShade', 'parapets', 'sunShade', 'sunMods', 'sunRay'].forEach(s => map.addSource(s, { type: 'geojson', data: empty }));
+    ['areas', 'modules', 'draft', 'obstacles', 'obsShade', 'parapets', 'sunShade', 'sunMods', 'sunRay', 'shadeMap'].forEach(s => map.addSource(s, { type: 'geojson', data: empty }));
     map.addLayer({ id: 'areas-fill', type: 'fill', source: 'areas', paint: { 'fill-color': ['case', ['get', 'sel'], 'rgba(255,176,32,0.20)', 'rgba(46,230,168,0.14)'] } });
+    map.addLayer({ id: 'shade-map', type: 'fill', source: 'shadeMap', paint: { 'fill-color': ['interpolate', ['linear'], ['get', 'l'], 0.5, 'rgba(255,230,120,0.25)', 3, 'rgba(255,176,32,0.55)', 5, 'rgba(255,107,61,0.65)', 10, 'rgba(224,69,123,0.72)', 30, 'rgba(70,20,110,0.85)'] } });
     map.addLayer({ id: 'modules-fill', type: 'fill', source: 'modules', paint: { 'fill-color': ['coalesce', ['get', 'c'], ['case', ['==', ['get', 'o'], 'L'], '#2B5BD7', '#1C3FAA']], 'fill-opacity': 0.93 } });
     map.addLayer({ id: 'modules-line', type: 'line', source: 'modules', paint: { 'line-color': '#A9C8FF', 'line-width': ['interpolate', ['linear'], ['zoom'], 17, 0.3, 21, 1.4] } });
     map.addLayer({ id: 'sun-mods', type: 'fill', source: 'sunMods', paint: { 'fill-color': '#FF8A3D', 'fill-opacity': 0.9 } });
@@ -858,7 +887,8 @@ function spin(){
   requestAnimationFrame(spin);
 }
 function openMap(isNew){
-  project.obstacles = project.obstacles || []; if (project.shadeWin == null) project.shadeWin = 0; project.mode = project.mode || 'remote';
+  project.obstacles = project.obstacles || []; project.mode = project.mode || 'remote'; project.visited = project.visited || {};
+  if (!project.shade) project.shade = project.shadeWin != null ? legacyRule(project.shadeWin) : { ...DEFAULT_RULE };
   show('mapScreen'); closeSheet(); exitEdit(true); exitSun(true); exitDraw(true); selectedObsId = null;
   $('#q').value = ''; $('#results').style.display = 'none';
   if (!map) buildMap(); else { map.resize(); }
@@ -914,29 +944,158 @@ $('#btnGps').onclick = () => {
   );
 };
 
+// ---------------- Guided design path ----------------
+const STEPS = [
+  { n: 1, k: 'site', t: 'Site' }, { n: 2, k: 'roof', t: 'Roof' }, { n: 3, k: 'obst', t: 'Obstacles' }, { n: 4, k: 'shade', t: 'Shading' },
+  { n: 5, k: 'mount', t: 'Mounting' }, { n: 6, k: 'module', t: 'Module' }, { n: 7, k: 'layout', t: 'Layout' }, { n: 8, k: 'check', t: 'Check' },
+  { n: 9, k: 'elec', t: 'Strings' }, { n: 10, k: 'results', t: 'Results', locked: true }
+];
+let curStep = 'site', viewCheck = false;
+const lat0 = a => centroid(a.ring)[1];
+function stepDone(k){
+  const p = project; if (!p) return false;
+  const v = p.visited || {};
+  switch (k){
+    case 'site': return !!p.location;
+    case 'roof': return p.areas.length > 0;
+    case 'obst': return (p.obstacles || []).length > 0 || !!v.obst;
+    case 'shade': return !!v.shade;
+    case 'mount': return !!v.mount;
+    case 'module': return !!v.module;
+    case 'layout': return p.areas.some(a => a.modules?.length);
+    case 'check': return !!p.check && p.areas.every(a => !a.modules?.length || p.check.areas?.[a.id]?.sig === sigOf(a));
+    case 'elec': return p.areas.some(a => a.strings?.list?.length);
+  }
+  return false;
+}
+function navFooter(n){
+  const prev = STEPS[n - 2], next = STEPS[n];
+  return `<div class="navRow">${prev ? `<button data-go="${prev.n}">← ${prev.t}</button>` : '<span></span>'}${next && !next.locked ? `<button class="go" data-go="${next.n}" data-from="${STEPS[n - 1].k}">Next: ${next.t} →</button>` : ''}</div>`;
+}
+function wireNav(sh){ sh.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { if (b.dataset.from){ project.visited = project.visited || {}; project.visited[b.dataset.from] = true; markDirty(); } openStep(+b.dataset.go); }); }
+function openStep(n){
+  const st = STEPS[n - 1]; if (!st) return;
+  if (st.locked) return toast('Results (yield, financials, report) — coming after cabling');
+  if (mode === 'sun') exitSun(true);
+  if (mode === 'edit' || mode === 'mods') exitEdit(true);
+  if (mode === 'draw') exitDraw(true);
+  viewCheck = st.k === 'check';
+  curStep = st.k;
+  const needArea = ['roof', 'mount', 'module', 'layout', 'check', 'elec'].includes(st.k);
+  if (st.k !== 'site' && !project.location && map.getZoom() < 15){ toast('Step 1 first: find the site'); return openStep(1); }
+  if (needArea && !project.areas.length){ toast('Draw the roof outline first'); curStep = 'roof'; return startDraw('roof'); }
+  if (st.k === 'site') return openSite();
+  if (st.k === 'obst') return openObstList();
+  if (st.k === 'shade') return openShade();
+  if (st.k === 'check') return openCheck();
+  if (st.k === 'elec') return openElec();
+  if (!areaById(selectedAreaId)) selectedAreaId = project.areas[project.areas.length - 1].id;
+  selectedObsId = null; renderSheet(); $('#sheet').classList.add('open'); renderAll();
+}
+function sheetHead(n, title, sub){
+  return `<div class="handle" id="sheetHandle"></div><div class="shead"><div><div class="stepTag">Step ${n} · ${STEPS[n - 1].t}</div><h3>${title}</h3>${sub ? `<p>${sub}</p>` : ''}</div><div class="sp"></div><button class="sbtn" id="closeSheet">✕</button></div>`;
+}
+function openSheetHtml(html){
+  const sh = $('#sheet'); sh.innerHTML = html; sh.scrollTop = 0; sh.classList.add('open');
+  $('#closeSheet').onclick = () => closeSheet(); $('#sheetHandle').onclick = () => closeSheet(); wireNav(sh); renderAll(); return sh;
+}
+
+// Step 1 — Site
+function openSite(){
+  const L = project.location, T = siteTemps(), O = sunSite(), tz = O ? sunTz(O) : 0;
+  const sh = openSheetHtml(`${sheetHead(1, '📍 Site', L ? esc(L.label) : 'Search an address, type coordinates or use GPS')}
+    <h4>Coordinates</h4>
+    <div class="grid2">
+      <div><div class="inpLbl">Latitude</div><div class="inp"><input id="sLat" inputmode="decimal" value="${L ? L.lat.toFixed(6) : ''}" placeholder="33.854700"><span>°</span></div></div>
+      <div><div class="inpLbl">Longitude</div><div class="inp"><input id="sLng" inputmode="decimal" value="${L ? L.lng.toFixed(6) : ''}" placeholder="35.537000"><span>°</span></div></div>
+    </div>
+    <div class="rowBtns"><button class="sbtn" id="sGo">Go to coordinates</button><button class="sbtn" id="sGps">◎ My location</button></div>
+    <div class="note">Decimal degrees (south and west negative). The search bar also accepts "lat, lng".</div>
+    <h4>Climate for design</h4>
+    <div class="grid2">
+      <div><div class="inpLbl">Record low (ambient)</div>${num('tMin', T.tMin, '°C')}</div>
+      <div><div class="inpLbl">Design high (ambient)</div>${num('tMax', T.tMax, '°C')}</div>
+    </div>
+    <div class="grid2" style="margin-top:10px">
+      <div><div class="inpLbl">Time zone (standard)</div>${num('tz', tz, 'h')}</div><div></div>
+    </div>
+    <div class="note">Temperatures drive the string voltage limits (step 9). Time zone is only used for clock times in the sun simulation.</div>
+    ${navFooter(1)}`);
+  const go = () => { const la = +$('#sLat').value.replace(',', '.'), ln = +$('#sLng').value.replace(',', '.'); if (isNaN(la) || isNaN(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180) return toast('Check the coordinates'); closeSheet(); goTo(ln, la, `${la.toFixed(5)}, ${ln.toFixed(5)}`); };
+  $('#sGo').onclick = go; $('#sGps').onclick = () => { closeSheet(); $('#btnGps').click(); };
+  sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const x = +i.value.replace(',', '.'); if (isNaN(x)) return; if (i.dataset.num === 'tz'){ if (x >= -12 && x <= 14){ project.sunTz = x; } } else T[i.dataset.num] = x; markDirty(); });
+}
+// Step 3 — Obstacles
+function openObstList(){
+  const obs = project.obstacles || [];
+  const sh = openSheetHtml(`${sheetHead(3, '🧱 Obstacles', `${obs.length} on the roof · anything that casts shade or blocks panels`)}
+    <div>${obs.length ? obs.map((o, i) => { const t = obsType(o.type); return `<div class="edgeRow" data-ob="${o.id}" style="grid-template-columns:40px 1fr 60px;cursor:pointer"><div style="font-size:22px">${t.i}</div><div><b>${esc(t.n)}</b><small>height ${fmt(+o.height || 0, 2)} m · clearance ${fmt(+o.clearance || 0, 2)} m</small></div><div style="text-align:right;color:var(--muted)">edit ›</div></div>`; }).join('') : '<div class="note">No obstacles yet. Tanks, solar water heaters, AC units, stair rooms and walls all cast shade — outline each one with its height.</div>'}</div>
+    <button class="btn-primary go-btn" id="obAdd">＋ Draw an obstacle</button>
+    <div class="note">Parapets belong to the roof edges (step 2). Neighbouring buildings or trees can be drawn as obstacles with their height above this roof.</div>
+    ${navFooter(3)}`);
+  sh.querySelectorAll('[data-ob]').forEach(r => r.onclick = () => openObstacle(r.dataset.ob));
+  $('#obAdd').onclick = () => { if (!project.areas.length) return toast('Draw the roof first (step 2)'); startDraw('obstacle'); };
+}
+// Step 4 — Shading rule & annual shade map
+function openShade(){
+  const R = project.shade;
+  const usesWin = R.mode === 'window' || R.mode === 'both', usesAnn = R.mode === 'annual' || R.mode === 'both';
+  const share = project.areas.map(a => { const g = shadeGridFor(a); return `${esc(a.name)}: <b>${fmt(g.okShare * 100, 0)} %</b> of the roof ≤ ${R.maxLoss} % loss`; }).join('<br>');
+  const sh = openSheetHtml(`${sheetHead(4, '🌗 Shading rule', 'Decide where panels may go and how rows are spaced')}
+    <h4>Rule</h4>
+    <div class="types rule">
+      ${[['window', '🕙 No-shade window', 'unshaded during set hours on a set day'], ['annual', '📊 Max annual loss', 'from the year-round shade map'], ['both', '🛡️ Both', 'strictest'], ['none', '🚫 Ignore', 'fill the roof, judge in Check']].map(([k, t, d]) => `<button data-mode="${k}" class="${R.mode === k ? 'on' : ''}" style="height:auto;padding:10px;flex-direction:column;align-items:flex-start;gap:2px"><span>${t}</span><small style="color:var(--muted);font-weight:500;font-size:11px">${d}</small></button>`).join('')}
+    </div>
+    <h4>No-shade window ${usesWin ? '' : '<span style="text-transform:none;letter-spacing:0;font-weight:500"> · used for row spacing only</span>'}</h4>
+    <div class="seg" id="mdSeg">${[['12-21', '21 Dec'], ['11-21', '21 Nov'], ['01-21', '21 Jan'], ['03-21', '21 Mar']].map(([v, t]) => `<button data-md="${v}" class="${R.md === v ? 'on' : ''}">${t}</button>`).join('')}</div>
+    <div class="grid2" style="margin-top:10px">
+      <div><div class="inpLbl">From (solar time)</div>${num('from', R.from, 'h')}</div>
+      <div><div class="inpLbl">To (solar time)</div>${num('to', R.to, 'h')}</div>
+    </div>
+    <div class="seg" style="margin-top:8px" id="hrSeg">${[[12, 12, 'Noon'], [10, 14, '10–14 h'], [9, 15, '9–15 h'], [8, 16, '8–16 h']].map(([f, t, l]) => `<button data-f="${f}" data-t="${t}" class="${+R.from === f && +R.to === t ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <h4>Annual loss threshold</h4>
+    <div class="grid2" style="align-items:end"><div><div class="inpLbl">Max shading loss per spot</div>${num('maxLoss', R.maxLoss, '%')}</div>
+      <button class="sbtn" id="mapTog" style="height:44px;justify-content:center">${showShadeMap ? '🙈 Hide shade map' : '🗺️ Show shade map'}</button></div>
+    <div class="note" style="line-height:1.6">${share || 'Draw a roof to see its shade map.'}</div>
+    <div class="note">Shade map: share of the yearly clear-sky sunlight on the module plane lost to obstacle and parapet shadows (21st of each month, every 30 min). Yellow ≈ 1–3 %, orange ≈ 5 %, pink ≈ 10 %, purple ≥ 30 %.</div>
+    <div class="rowBtns"><button class="sbtn" id="goSun">☀ Sun & shadow simulation</button></div>
+    <div class="note">Active rule: <b style="color:var(--txt)">${ruleLabel()}</b>. Changing it re-distributes existing layouts.</div>
+    ${navFooter(4)}`);
+  const apply = () => { relayoutAll(); markDirty(); openShade(); };
+  sh.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => { R.mode = b.dataset.mode; if (R.mode === 'annual' || R.mode === 'both') showShadeMap = true; apply(); });
+  sh.querySelectorAll('[data-md]').forEach(b => b.onclick = () => { R.md = b.dataset.md; apply(); });
+  sh.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { R.from = +b.dataset.f; R.to = +b.dataset.t; apply(); });
+  sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const x = +i.value.replace(',', '.'); if (isNaN(x)) return;
+    if (i.dataset.num === 'maxLoss') R.maxLoss = Math.max(0, Math.min(100, x)); else R[i.dataset.num] = Math.max(4, Math.min(20, x));
+    Object.keys(shadeCache).forEach(k => delete shadeCache[k]); apply(); });
+  $('#mapTog').onclick = () => { showShadeMap = !showShadeMap; renderAll(); openShade(); };
+  $('#goSun').onclick = () => enterSun();
+}
+// Step 8 — Check
+function openCheck(){
+  const C = project.check, stale = !stepDone('check');
+  const rows = project.areas.filter(a => a.modules?.length).map(a => { const c = C?.areas?.[a.id]; if (!c || c.sig !== sigOf(a)) return `<div class="edgeRow" style="grid-template-columns:1fr"><div><b>${esc(a.name)}</b><small>not checked yet</small></div></div>`;
+    const hist = [[0, 1], [1, 3], [3, 5], [5, 10], [10, 101]].map(([lo, hi]) => c.losses.filter(v => v >= lo && v < hi).length);
+    return `<div class="edgeRow" style="grid-template-columns:1fr"><div><b>${esc(a.name)}</b> · ${c.losses.length} modules · mean loss <b style="color:${lossColor(c.mean)}">${fmt(c.mean, 1)} %</b> · worst ${fmt(c.max, 1)} %
+      <small>${hist.map((k, i) => `<span style="color:${lossColor([0.5, 2, 4, 7, 20][i])}">■</span> ${['<1', '1–3', '3–5', '5–10', '>10'][i]} %: ${k}`).join(' · ')}</small></div></div>`; }).join('');
+  const sh = openSheetHtml(`${sheetHead(8, '🔎 Shading check', C ? `Last run ${new Date(C.at).toLocaleString()} · rule: ${esc(C.rule)}` : 'Annual shading loss of each module in the final layout')}
+    <button class="btn-primary go-btn" id="ckRun" style="margin-top:6px">${stale ? '▶ Run annual check' : '↻ Run again'}</button>
+    <div style="margin-top:10px">${rows || '<div class="note">No modules laid out yet (step 7).</div>'}</div>
+    <div class="note">Includes obstacles, parapets and row-to-row shading (tilted rows). Clear-sky weighting on the module plane, 21st of each month every 30 min. Conservative: a module counts as lost for a time step when any shadow touches it (tilted: its lower edge). Modules are coloured by loss on the map.</div>
+    <div class="rowBtns"><button class="sbtn" id="ckSun">☀ Sun & shadow simulation</button>${project.areas.some(a => a.modules?.length) ? '<button class="sbtn" id="ckEdit">✋ Remove shaded modules</button>' : ''}</div>
+    ${navFooter(8)}`);
+  $('#ckRun').onclick = () => { $('#ckRun').innerHTML = '<span class="spinner"></span> Computing the year…'; runCheck(() => { renderAll(); openCheck(); }); };
+  $('#ckSun').onclick = () => enterSun();
+  if ($('#ckEdit')) $('#ckEdit').onclick = () => { const a = areaById(selectedAreaId) || project.areas.find(x => x.modules?.length); viewCheck = true; startModEdit(a.id); };
+}
+
 // ---------------- Steps bar ----------------
 function renderSteps(){
-  const hasLoc = !!project?.location, hasArea = project?.areas.length > 0, hasMods = project?.areas.some(a => a.modules?.length);
-  const st = [
-    { n: 1, t: 'Location', done: hasLoc, active: !hasLoc },
-    { n: 2, t: 'Roof area', done: hasArea, active: hasLoc && !hasArea },
-    { n: 3, t: 'Obstacles', done: (project?.obstacles || []).length > 0, active: false },
-    { n: 4, t: 'Panels', done: hasMods, active: hasArea && !hasMods },
-    { n: 5, t: 'Strings & inverters', done: project?.areas.some(a => a.strings?.list?.length), active: hasMods && !project.areas.some(a => a.strings) },
-    { n: 6, t: 'DC/AC cabling', locked: true }
-  ];
-  $('#steps').innerHTML = st.map(s => `<button class="chip ${s.done ? 'done' : ''} ${s.active ? 'active' : ''} ${s.locked ? 'locked' : ''}" data-step="${s.n}"><i>${s.done ? '✓' : s.locked ? '🔒' : s.n}</i>${s.t}</button>`).join('');
-  $('#steps').querySelectorAll('.chip').forEach(c => c.onclick = () => {
-    const n = +c.dataset.step;
-    if (mode === 'sun') exitSun();
-    if (mode === 'edit' || mode === 'mods') exitEdit(true);
-    if (n === 1) $('#q').focus();
-    if (n === 2) startDraw('roof');
-    if (n === 3) startDraw('obstacle');
-    if (n === 4) openPanels();
-    if (n === 5) openElec();
-    if (n === 6) toast('DC/AC cabling — coming in the next development step');
-  });
+  const firstOpen = STEPS.find(x => !x.locked && !stepDone(x.k));
+  $('#steps').innerHTML = STEPS.map(x => { const d = stepDone(x.k), on = x.k === curStep && $('#sheet').classList.contains('open');
+    return `<button class="chip ${d ? 'done' : ''} ${on || (!on && firstOpen === x && !$('#sheet').classList.contains('open')) ? 'active' : ''} ${x.locked ? 'locked' : ''}" data-step="${x.n}"><i>${d ? '✓' : x.locked ? '🔒' : x.n}</i>${x.t}</button>`; }).join('');
+  $('#steps').querySelectorAll('.chip').forEach(c => c.onclick = () => openStep(+c.dataset.step));
+  const act = $('#steps .chip.active'); if (act && act.scrollIntoView) try { act.scrollIntoView({ inline: 'center', block: 'nearest' }); } catch(e){}
 }
 
 // ---------------- Rendering ----------------
@@ -949,12 +1108,13 @@ function renderAll(){
   const mods = [];
   project.areas.forEach(a => {
     const col = {}; (a.strings?.list || []).forEach(s => s.mods.forEach(i => col[i] = s.color));
-    (a.modules || []).forEach((m, i) => mods.push({ type: 'Feature', properties: { areaId: a.id, i, o: (a.orients || [])[i] || 'P', c: a.strings ? (col[i] || '#3A3F55') : null }, geometry: { type: 'Polygon', coordinates: [ringClosed(m)] } }));
+    const ck = viewCheck && project.check?.areas?.[a.id], ckOk = ck && ck.sig === sigOf(a);
+    (a.modules || []).forEach((m, i) => mods.push({ type: 'Feature', properties: { areaId: a.id, i, o: (a.orients || [])[i] || 'P', c: ckOk ? lossColor(ck.losses[i] || 0) : a.strings && !viewCheck ? (col[i] || '#3A3F55') : null }, geometry: { type: 'Polygon', coordinates: [ringClosed(m)] } }));
   });
   map.getSource('modules').setData({ type: 'FeatureCollection', features: mods });
   const obs = project.obstacles || [];
   map.getSource('obstacles').setData({ type: 'FeatureCollection', features: obs.map(o => ({ type: 'Feature', properties: { id: o.id, sel: o.id === selectedObsId }, geometry: { type: 'Polygon', coordinates: [ringClosed(o.ring)] } })) });
-  map.getSource('obsShade').setData({ type: 'FeatureCollection', features: obs.map(o => { const r = obstacleShadowLL(o, o.ring[0][1], project.shadeWin || 0); return r ? { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ringClosed(r)] } } : null; }).filter(Boolean) });
+  map.getSource('obsShade').setData({ type: 'FeatureCollection', features: obs.map(o => { const r = (project.shade.mode === 'window' || project.shade.mode === 'both') ? obstacleShadowLL(o, o.ring[0][1], project.shade) : null; return r ? { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ringClosed(r)] } } : null; }).filter(Boolean) });
   const par = [];
   project.areas.forEach(a => (a.settings.parapets || []).forEach((hh, i) => { if (Number(hh) > 0 && i < a.ring.length) par.push({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [a.ring[i], a.ring[(i + 1) % a.ring.length]] } }); }));
   map.getSource('parapets').setData({ type: 'FeatureCollection', features: par });
@@ -966,7 +1126,7 @@ function renderAll(){
   else if (mode !== 'draw' && mode !== 'mods') renderEdgeLabels(sel ? sel.ring : [], true, !!sel);
   else if (mode === 'mods') renderEdgeLabels([], true, false);
   $('#obsLbl').style.display = project.areas.length && !(project.obstacles || []).length ? '' : 'none';
-  renderStringLabels();
+  renderStringLabels(); renderShadeMap();
 }
 function renderDraft(){
   if (!mapReady) return;
@@ -1064,29 +1224,80 @@ function finishDraw(){
   const area = { id: uid(), name: 'Area ' + (project.areas.length + 1), ring: draft.slice(), settings: defaultSettings(), modules: [], stats: null };
   project.areas.push(area); selectedAreaId = area.id;
   exitDraw(true); markDirty(); renderAll();
-  toast(`${area.name}: ${fmt(areaM2(pts), 1)} m² — now choose the module`);
-  setTimeout(openPanels, 350);
+  toast(`${area.name}: ${fmt(areaM2(pts), 1)} m² — set pitch and parapets`);
+  setTimeout(() => openStep(2), 350);
 }
 
 // ---------------- Panels & layout sheet ----------------
 $('#btnPanels').onclick = () => openPanels();
 function openPanels(){
   if (!project.areas.length){ toast('Draw a roof area first'); return; }
-  selectedObsId = null;
-  if (!areaById(selectedAreaId)) selectedAreaId = project.areas[project.areas.length - 1].id;
-  renderSheet(); $('#sheet').classList.add('open'); renderAll();
+  const k = ['roof', 'mount', 'module', 'layout'].includes(curStep) ? curStep : 'layout';
+  openStep(STEPS.find(x => x.k === k).n);
 }
-function closeSheet(){ $('#sheet').classList.remove('open'); if (selectedObsId){ selectedObsId = null; if (mapReady) renderAll(); } renderSummary(); }
+function closeSheet(){ $('#sheet').classList.remove('open'); viewCheck = false; if (selectedObsId){ selectedObsId = null; } if (mapReady && project) renderAll(); else renderSummary(); }
 function seg(key, opts, val){ return `<div class="seg" data-seg="${key}">${opts.map(([v, t]) => `<button data-v="${v}" class="${v === val ? 'on' : ''}">${t}</button>`).join('')}</div>`; }
 function num(key, val, unit, ph=''){ return `<div class="inp"><input inputmode="decimal" data-num="${key}" value="${val ?? ''}" placeholder="${ph}"><span>${unit}</span></div>`; }
 function renderSheet(keepScroll){
   const sh = $('#sheet'), top = sh.scrollTop;
   const a = areaById(selectedAreaId); if (!a) return;
+  const step = ['roof', 'mount', 'module', 'layout'].includes(curStep) ? curStep : 'layout';
+  const n = STEPS.find(x => x.k === step).n;
   const s = a.settings, pnl = panelById(s.panelId);
   const P = makeProj(centroid(a.ring)), pts = a.ring.map(P.fwd);
   const A = areaM2(pts), per = perimeter(pts);
   const others = project.areas.length > 1 ? `<div class="seg" style="margin:10px 0 0" id="areaTabs">${project.areas.map(x => `<button data-a="${x.id}" class="${x.id === a.id ? 'on' : ''}">${esc(x.name)}</button>`).join('')}</div>` : '';
-  const mods = allPanels().filter(p => !p.hidden || p.id === s.panelId).map(p => `
+  const nrmAll = edgeNormals(pts);
+  const st = a.stats;
+  const L = pnl.length / 1000, W = pnl.width / 1000;
+  const slopeDim = s.orientation === 'landscape' ? W : L;
+  const winSuns = sunWindow(centroid(a.ring)[1], project.shade);
+  const eqAz = centroid(a.ring)[1] >= 0 ? Math.PI : 0;
+  const autoGap = shadowAlong(slopeDim * Math.sin((Number(s.tilt) || 0) * D2R), winSuns, eqAz + Math.PI);
+  let body = '';
+  if (step === 'roof'){
+    body = `
+    <div class="rowBtns"><button class="sbtn" id="editShape">✥ Edit corners</button><button class="sbtn" id="newArea">＋ New roof area</button></div>
+    <h4>Roof plane</h4>
+    <div class="grid2">
+      <div><div class="inpLbl">Roof pitch (0 = flat)</div>${num('pitch', s.pitch || '', '°', '0')}</div>
+      <div><div class="inpLbl">Roof faces (azimuth)</div>${num('slopeAz', +(s.pitch) > 0 ? s.slopeAz : '', '°', '—')}</div>
+    </div>
+    ${+(s.pitch) > 0 ? `<span class="lbl2">Downslope side — tap the eave edge</span><div class="types">${a.ring.map((_, i) => `<button data-slope="${i}" class="${s.slopeEdge === i ? 'on' : ''}"><b style="color:var(--sun)">E${i + 1}</b> faces ${compass(nrmAll[i])} · ${Math.round(((nrmAll[i] / D2R) % 360 + 360) % 360)}°</button>`).join('')}</div>
+    <div class="note">Real (sloped) roof area ${fmt(A / Math.cos((+s.pitch) * D2R), 1)} m². On a pitched roof the modules lie flush in the roof plane.</div>` : ''}
+    <h4>Edges, setback & parapets</h4>
+    <div class="grid2" style="align-items:end">
+      <div><div class="inpLbl">Edge setback (access / wind zone)</div>${num('setback', s.setback, 'm')}</div>
+      <div><div class="inpLbl">Parapet height — all edges</div>${num('parapetAll', '', 'm', 'e.g. 1.0')}</div>
+    </div>
+    <div style="margin-top:8px">${a.ring.map((p, i) => { const q = a.ring[(i + 1) % a.ring.length], A1 = P.fwd(p), B1 = P.fwd(q);
+      const sbE = st && st.edgeSetbacks ? st.edgeSetbacks[i] : null;
+      return `<div class="edgeRow"><div class="e">E${i + 1}</div><div>${fmt(Math.hypot(B1[0] - A1[0], B1[1] - A1[1]), 1)} m · faces ${compass(nrmAll[i])}<small>${sbE != null ? 'effective setback ' + fmt(sbE, 2) + ' m' : 'parapet height →'}</small></div>${num('par' + i, (s.parapets || [])[i] || '', 'm', '0')}</div>`; }).join('')}</div>
+    <div class="rowBtns"><button class="sbtn" id="clearPar">Clear parapets</button></div>
+    <div class="note">Parapets are part of the roof. How much their shadow pushes the panels back is decided by the shading rule in step 4.</div>`;
+  }
+  if (step === 'mount'){
+    body = `
+    <h4>Mounting system</h4>
+    ${seg('mount', [['flush', 'Flush (roof plane)'], ['tilted', 'Tilted rows']], s.mount)}
+    ${s.mount === 'tilted' ? `
+      <div class="grid2" style="margin-top:12px">
+        <div><div class="inpLbl">Tilt</div>${num('tilt', s.tilt, '°')}</div>
+        <div><div class="inpLbl">Row gap (empty = auto)</div>${num('rowGap', s.rowGap, 'm', 'auto ' + autoGap.toFixed(2))}</div>
+      </div>
+      <div class="note">Auto row gap: no row-to-row shading during the window of step 4 (${mdLabel(project.shade.md)}, ${hLabel(Math.min(project.shade.from, project.shade.to))}–${hLabel(Math.max(project.shade.from, project.shade.to))}). Rows face ${lat0(a) >= 0 ? 'south' : 'north'}.${+s.pitch > 0 ? ' Tilted rows ignore the roof pitch.' : ''}</div>` : `<div class="note">${+s.pitch > 0 ? `Flush on a ${s.pitch}° roof facing ${compass((+s.slopeAz || 0) * D2R)}.` : 'Flush on a flat roof (0° tilt).'} No row-to-row gap.</div>`}
+    <span class="lbl2">Module orientation</span>
+    ${seg('orientation', [['portrait', 'Portrait'], ['landscape', 'Landscape'], ['auto', 'Best of both']], s.orientation)}
+    <span class="lbl2">Fill leftover space with the other orientation</span>
+    ${seg('fillGaps', [['on', 'On'], ['off', 'Off']], s.fillGaps === false ? 'off' : 'on')}
+    ${+s.pitch > 0 && s.mount !== 'tilted' ? '' : `<span class="lbl2">Row direction</span>
+    ${seg('align', [['edge', 'Best roof edge'], ['ew', 'East–West'], ['custom', 'Custom']], s.align)}
+    ${s.align === 'custom' ? `<div style="margin-top:10px"><div class="inpLbl">Row azimuth (0 = N, 90 = E)</div>${num('customBearing', s.customBearing, '°')}</div>` : ''}`}
+    <div class="grid2" style="margin-top:12px"><div><div class="inpLbl">Gap between modules</div>${num('gap', s.gap, 'm')}</div><div></div></div>
+    <div class="next"><span style="font-size:20px">🧱</span><div>Coming next: 2P / 3L tables, East–West dual tilt and walkways.</div></div>`;
+  }
+  if (step === 'module'){
+    const mods = allPanels().filter(p => !p.hidden || p.id === s.panelId).map(p => `
     <div class="mod ${p.id === s.panelId ? 'sel' : ''}" data-pid="${esc(p.id)}">
       <div class="top"><div class="radio"></div><div class="nm"><b>${esc(p.model)}</b><small>${esc(p.manufacturer)}${p.tech ? ' · ' + esc(p.tech) : ''}${p.user ? ' · imported' : ''}</small></div><div class="w">${p.pmax}<small> W</small></div></div>
       <div class="ds">
@@ -1098,65 +1309,20 @@ function renderSheet(keepScroll){
         <span>α Isc <b>${p.tcIsc ?? '—'} %/°C</b></span><span>Vmax sys <b>${p.vmax ?? '—'} V</b></span>
       </div>
     </div>`).join('');
-  const nrmAll = edgeNormals(pts);
-  const L = pnl.length / 1000, W = pnl.width / 1000;
-  const slope = s.orientation === 'landscape' ? W : L; // 'auto' → shows portrait gap
-  const autoGap = autoRowGap(slope, (Number(s.tilt) || 0) * Math.PI / 180, centroid(a.ring)[1]);
-  const st = a.stats;
-  sh.innerHTML = `
-    <div class="handle" id="sheetHandle"></div>
-    <div class="shead">
-      <div><h3 id="renArea">${esc(a.name)} <span style="font-size:13px;color:var(--muted)">✎</span></h3><p>${fmt(A, 1)} m² · perimeter ${fmt(per, 1)} m · ${a.ring.length} corners</p></div>
-      <div class="sp"></div>
-      <button class="sbtn danger" id="delArea">Delete</button>
-      <button class="sbtn" id="closeSheet">Done</button>
-    </div>
-    ${others}
-    <div class="rowBtns"><button class="sbtn" id="editShape">✥ Edit corners</button>${a.modules?.length ? `<button class="sbtn" id="editMods">✋ Add / remove modules</button>` : ''}</div>
-    <h4>① Module</h4>
+    body = `
+    <h4>Module</h4>
     <div class="mods" id="mods">${mods}</div>
     <div style="display:flex;gap:8px;margin-top:10px"><button class="sbtn" id="importDb">⤓ Import panel database (.json / .csv)</button></div>
-    <div class="note">Starter values from manufacturer datasheets — verify against the latest revision. CSV columns: manufacturer, model, pmax, voc, isc, vmp, imp, eff, length, width, thickness, weight, tcPmax, tcVoc, tcIsc, cells, vmax.</div>
-
-    <h4>② Layout</h4>
-    <span class="lbl2">Orientation</span>
-    ${seg('orientation', [['portrait', 'Portrait'], ['landscape', 'Landscape'], ['auto', 'Best']], s.orientation)}
-    <span class="lbl2">Fill leftover space with the other orientation</span>
-    ${seg('fillGaps', [['on', 'On'], ['off', 'Off']], s.fillGaps === false ? 'off' : 'on')}
-    <span class="lbl2">Mounting</span>
-    ${seg('mount', [['flush', 'Flush / pitched roof'], ['tilted', 'Tilted rows (flat)']], s.mount)}
-    ${s.mount === 'tilted' ? `
-      <div class="grid2" style="margin-top:12px">
-        <div><div class="inpLbl">Tilt</div>${num('tilt', s.tilt, '°')}</div>
-        <div><div class="inpLbl">Row gap (empty = auto)</div>${num('rowGap', s.rowGap, 'm', 'auto ' + autoGap.toFixed(2))}</div>
-      </div>
-      <div class="note">Auto gap: no inter-row shading at solar noon on the winter solstice for this latitude.</div>` : `
-      <div class="grid2" style="margin-top:12px">
-        <div><div class="inpLbl">Roof pitch (0 = flat)</div>${num('pitch', s.pitch || '', '°', '0')}</div>
-        <div><div class="inpLbl">Roof faces (azimuth)</div>${num('slopeAz', +(s.pitch) > 0 ? s.slopeAz : '', '°', '—')}</div>
-      </div>
-      ${+(s.pitch) > 0 ? `<span class="lbl2">Downslope side — tap the eave edge</span><div class="types">${a.ring.map((_, i) => `<button data-slope="${i}" class="${s.slopeEdge === i ? 'on' : ''}"><b style="color:var(--sun)">E${i + 1}</b> faces ${compass(nrmAll[i])} · ${Math.round(((nrmAll[i] / D2R) % 360 + 360) % 360)}°</button>`).join('')}</div>
-      <div class="note">Panels lie flush in the roof plane: rows follow the contour, depth is foreshortened by cos(pitch) in the plan view. Real roof area ${fmt(A / Math.cos((+s.pitch) * D2R), 1)} m².</div>` : ''}`}
-    <div class="grid2" style="margin-top:12px">
-      <div><div class="inpLbl">Edge setback</div>${num('setback', s.setback, 'm')}</div>
-      <div><div class="inpLbl">Module gap</div>${num('gap', s.gap, 'm')}</div>
-    </div>
-    <span class="lbl2">Row direction</span>
-    ${seg('align', [['edge', 'Best roof edge'], ['ew', 'East–West'], ['custom', 'Custom']], s.align)}
-    ${s.align === 'custom' ? `<div style="margin-top:10px"><div class="inpLbl">Row azimuth (0 = N, 90 = E)</div>${num('customBearing', s.customBearing, '°')}</div>` : ''}
-
-    <h4>③ Parapets & shading</h4>
-    <span class="lbl2">No-shade window on 21 Dec (rows, parapets, obstacles)</span>
-    ${seg('shadeWin', [['0', 'Noon'], ['2', '10–14 h'], ['3', '9–15 h']], String(project.shadeWin || 0))}
-    <div class="grid2" style="margin-top:12px;align-items:end">
-      <div><div class="inpLbl">Parapet height — all edges</div>${num('parapetAll', '', 'm', 'e.g. 1.0')}</div>
-      <button class="sbtn" id="clearPar" style="height:44px;justify-content:center">Clear parapets</button>
-    </div>
-    <div style="margin-top:8px">${a.ring.map((p, i) => { const q = a.ring[(i + 1) % a.ring.length], P2 = makeProj(centroid(a.ring)), A1 = P2.fwd(p), B1 = P2.fwd(q); const nrm = edgeNormals(a.ring.map(P2.fwd))[i];
-      const sbE = st && st.edgeSetbacks ? st.edgeSetbacks[i] : null;
-      return `<div class="edgeRow"><div class="e">E${i + 1}</div><div>${fmt(Math.hypot(B1[0] - A1[0], B1[1] - A1[1]), 1)} m · faces ${compass(nrm)}<small>${sbE != null ? 'setback ' + fmt(sbE, 2) + ' m' : 'parapet height →'}</small></div>${num('par' + i, (s.parapets || [])[i] || '', 'm', '0')}</div>`; }).join('')}</div>
-    <div class="note">Parapets on the equator-facing side push panels back by their shadow length; the north side (south in the southern hemisphere) only keeps the base setback. Obstacles: tap the red ⊠ button.</div>
-
+    <div class="note">Values from manufacturer datasheets — verify against the latest revision. CSV columns: manufacturer, model, pmax, voc, isc, vmp, imp, eff, length, width, thickness, weight, tcPmax, tcVoc, tcIsc, cells, vmax.</div>`;
+  }
+  if (step === 'layout'){
+    body = `
+    <h4>Design inputs</h4>
+    <div class="note" style="font-size:12.5px;line-height:1.7;margin:0">
+      <b style="color:var(--txt)">Module</b> ${esc(pnl.model)} · ${pnl.pmax} W<br>
+      <b style="color:var(--txt)">Mounting</b> ${s.mount === 'tilted' ? `tilted rows ${s.tilt}°` : +s.pitch > 0 ? `flush, ${s.pitch}° roof` : 'flush, flat roof'} · ${s.orientation}${s.fillGaps === false ? '' : ' + fill'}<br>
+      <b style="color:var(--txt)">Shading rule</b> ${ruleLabel()}<br>
+      <b style="color:var(--txt)">Obstacles</b> ${(project.obstacles || []).length} · parapet edges ${(s.parapets || []).filter(h => +h > 0).length}</div>
     <button class="btn-primary go-btn" id="runLayout">
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><rect x="3" y="4" width="7" height="7" rx="1"/><rect x="14" y="4" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
       ${a.modules?.length ? 'Re-distribute panels' : 'Distribute panels'}
@@ -1169,37 +1335,49 @@ function renderSheet(keepScroll){
         <div class="stat"><b>${fmt(st.moduleArea, 0)} m²</b><small>module area</small></div>
         <div class="stat"><b>${st.faceAz != null ? Math.round(st.faceAz / D2R) + '° ' + compass(st.faceAz) : fmt(st.rowBearing, 0) + '°'}</b><small>${st.faceAz != null ? 'modules face · tilt ' + fmt(st.tilt || 0, 0) + '°' : 'row azimuth'}</small></div>
         <div class="stat"><b>${st.weight ? fmt(st.weight / 1000, 2) + ' t' : '—'}</b><small>module weight</small></div>
-        <div class="stat" style="grid-column:span 3"><b style="font-size:14px">${st.portrait ?? st.count} portrait · ${st.landscape ?? 0} landscape</b><small>${st.directionsTried || 1} row direction(s) tested · lighter blue = landscape fill</small></div>
+        <div class="stat" style="grid-column:span 3"><b style="font-size:14px">${st.portrait ?? st.count} portrait · ${st.landscape ?? 0} landscape</b><small>${st.directionsTried || 1} row direction(s) tested${st.pitch > 0 || s.mount === 'tilted' ? '' : ''} · lighter blue = landscape fill</small></div>
       </div>
-      <button class="btn-primary go-btn" id="goElec">🔌 Strings & inverters${a.strings ? ` · ${a.strings.list.length} × ${a.strings.n}` : ''}</button>` : ''}
-  `;
-  if (keepScroll) sh.scrollTop = top;
+      <div class="rowBtns"><button class="sbtn" id="editMods">✋ Add / remove modules</button></div>` : ''}`;
+  }
+  sh.innerHTML = `
+    <div class="handle" id="sheetHandle"></div>
+    <div class="shead">
+      <div><div class="stepTag">Step ${n} · ${STEPS[n - 1].t}</div><h3 id="renArea">${esc(a.name)} <span style="font-size:13px;color:var(--muted)">✎</span></h3><p>${fmt(A, 1)} m² · perimeter ${fmt(per, 1)} m · ${a.ring.length} corners</p></div>
+      <div class="sp"></div>
+      ${step === 'roof' ? '<button class="sbtn danger" id="delArea">Delete</button>' : ''}
+      <button class="sbtn" id="closeSheet">✕</button>
+    </div>
+    ${others}
+    ${body}
+    ${navFooter(n)}`;
+  if (keepScroll) sh.scrollTop = top; else sh.scrollTop = 0;
   // wire events
+  wireNav(sh);
   $('#closeSheet').onclick = () => { closeSheet(); };
   $('#sheetHandle').onclick = () => closeSheet();
-  $('#delArea').onclick = async () => {
+  if ($('#delArea')) $('#delArea').onclick = async () => {
     if (await modal({ title: `Delete ${a.name}?`, text: 'The outline and its panel layout will be removed.', ok: 'Delete', danger: true })){
       project.areas = project.areas.filter(x => x.id !== a.id); selectedAreaId = null; closeSheet(); markDirty(); renderAll();
     }
   };
   sh.querySelectorAll('#areaTabs [data-a]').forEach(b => b.onclick = () => { selectedAreaId = b.dataset.a; renderSheet(); renderAll(); });
   sh.querySelectorAll('.mod').forEach(m => m.onclick = () => { s.panelId = m.dataset.pid; changed(); });
-  sh.querySelectorAll('[data-seg]').forEach(g => g.querySelectorAll('button').forEach(b => b.onclick = () => { const k = g.dataset.seg; if (k === 'shadeWin'){ project.shadeWin = +b.dataset.v; relayoutAll(); renderAll(); renderSheet(true); return; } s[k] = k === 'fillGaps' ? b.dataset.v === 'on' : b.dataset.v; changed(); }));
+  sh.querySelectorAll('[data-seg]').forEach(g => g.querySelectorAll('button').forEach(b => b.onclick = () => { const k = g.dataset.seg; s[k] = k === 'fillGaps' ? b.dataset.v === 'on' : b.dataset.v; changed(); }));
   sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const v = i.value.trim().replace(',', '.');
     if (i.dataset.num === 'parapetAll'){ const x = +v; if (!isNaN(x)) { s.parapets = a.ring.map(() => x); changed(); } return; }
     if (i.dataset.num === 'pitch'){ const x = Math.max(0, Math.min(75, +v || 0)); s.pitch = x;
-      if (x > 0 && s.slopeAz == null){ const eq = centroid(a.ring)[1] >= 0 ? Math.PI : 0; let bi = 0, bd = 9; nrmAll.forEach((n, j) => { const d = Math.abs(Math.atan2(Math.sin(n - eq), Math.cos(n - eq))); if (d < bd){ bd = d; bi = j; } }); s.slopeEdge = bi; s.slopeAz = Math.round(((nrmAll[bi] / D2R) % 360 + 360) % 360); }
+      if (x > 0 && s.slopeAz == null){ let bi = 0, bd = 9; nrmAll.forEach((nn, j) => { const d = Math.abs(Math.atan2(Math.sin(nn - eqAz), Math.cos(nn - eqAz))); if (d < bd){ bd = d; bi = j; } }); s.slopeEdge = bi; s.slopeAz = Math.round(((nrmAll[bi] / D2R) % 360 + 360) % 360); }
       changed(); return; }
     if (i.dataset.num === 'slopeAz'){ const x = +v; if (!isNaN(x)){ s.slopeAz = ((x % 360) + 360) % 360; s.slopeEdge = null; } changed(); return; }
     if (/^par\d+$/.test(i.dataset.num)){ const k = +i.dataset.num.slice(3); s.parapets = a.ring.map((_, j) => (s.parapets || [])[j] || 0); s.parapets[k] = isNaN(+v) ? 0 : +v; changed(); return; } s[i.dataset.num] = (i.dataset.num === 'rowGap' && v === '') ? '' : (isNaN(+v) ? s[i.dataset.num] : +v); changed(); });
-  $('#importDb').onclick = () => $('#fileIn').click();
+  if ($('#importDb')) $('#importDb').onclick = () => $('#fileIn').click();
   $('#renArea').onclick = async () => { const nm = await modal({ title: 'Rename area', input: a.name, ok: 'Rename' }); if (nm){ a.name = nm; markDirty(); renderSheet(true); } };
-  $('#editShape').onclick = () => startEdit('area', a.id);
+  if ($('#editShape')) $('#editShape').onclick = () => startEdit('area', a.id);
+  if ($('#newArea')) $('#newArea').onclick = () => startDraw('roof');
   if ($('#editMods')) $('#editMods').onclick = () => startModEdit(a.id);
   sh.querySelectorAll('[data-slope]').forEach(b => b.onclick = () => { const i = +b.dataset.slope; s.slopeEdge = i; s.slopeAz = Math.round(((nrmAll[i] / D2R) % 360 + 360) % 360); changed(); });
-  $('#clearPar').onclick = () => { s.parapets = []; changed(); };
-  $('#runLayout').onclick = () => runLayout(a, true);
-  if ($('#goElec')) $('#goElec').onclick = () => openElec(a.id);
+  if ($('#clearPar')) $('#clearPar').onclick = () => { s.parapets = []; changed(); };
+  if ($('#runLayout')) $('#runLayout').onclick = () => runLayout(a, true);
   function changed(){
     const { parapets, pitch, slopeAz, slopeEdge, ...rest } = s; LS.set('solarscout.lastSettings', rest);
     if (a.manual && a.modules?.length) toast('Layout re-distributed — manual module edits were replaced');
@@ -1213,7 +1391,7 @@ function runLayout(a, announce){
   const btn = $('#runLayout'); if (btn) btn.innerHTML = `<span class="spinner"></span> Distributing…`;
   setTimeout(() => {
     const t0 = performance.now();
-    const res = computeLayout(a.ring, pnl, a.settings, { obstacles: project.obstacles, shadeWin: project.shadeWin || 0 });
+    const res = computeLayout(a.ring, pnl, a.settings, layoutOpts(a));
     a.modules = res.modules; a.orients = res.orients; a.stats = res.stats; a.manual = false; a.strings = null;
     markDirty(); renderAll(); renderSheet(true);
     if (announce) toast(res.stats.count ? `${res.stats.count} × ${pnl.pmax} W = ${fmt(res.stats.kwp, 2)} kWp (${Math.round(performance.now() - t0)} ms)` : 'No module fits — reduce setback or check the outline');
@@ -1221,7 +1399,7 @@ function runLayout(a, announce){
 }
 
 function relayoutAll(){
-  project.areas.forEach(a => { if (a.modules?.length){ const r = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, { obstacles: project.obstacles, shadeWin: project.shadeWin || 0 }); a.modules = r.modules; a.orients = r.orients; a.stats = r.stats; a.manual = false; a.strings = null; } });
+  project.areas.forEach(a => { if (a.modules?.length){ const r = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = r.modules; a.orients = r.orients; a.stats = r.stats; a.manual = false; a.strings = null; } });
 }
 // ---------------- Obstacle sheet ----------------
 function openObstacle(id){
@@ -1229,8 +1407,8 @@ function openObstacle(id){
   selectedObsId = id; selectedAreaId = null; renderAll();
   const sh = $('#sheet'), t = obsType(ob.type);
   const P = makeProj(centroid(ob.ring)), A = areaM2(ob.ring.map(P.fwd));
-  const lat = ob.ring[0][1], win = project.shadeWin || 0;
-  const sun = sunPositions(lat, 0)[0];
+  const lat = ob.ring[0][1], R = project.shade;
+  const sun = sunAt(lat, declination(doyOf(R.md)), 0);
   sh.innerHTML = `
     <div class="handle" id="sheetHandle"></div>
     <div class="shead"><div><h3>${t.i} ${esc(t.n)}</h3><p>${fmt(A, 2)} m² footprint · ${ob.ring.length} corners</p></div><div class="sp"></div>
@@ -1241,14 +1419,14 @@ function openObstacle(id){
       <div><div class="inpLbl">Height above roof</div><div class="inp"><input inputmode="decimal" id="obH" value="${ob.height}"><span>m</span></div></div>
       <div><div class="inpLbl">Clearance around it</div><div class="inp"><input inputmode="decimal" id="obC" value="${ob.clearance}"><span>m</span></div></div>
     </div>
-    <div class="note">Dark area on the map = its shadow during the no-shade window (${WIN_LABEL[win] || 'noon'}, 21 Dec). Noon shadow length: ${fmt((Number(ob.height) || 0) / Math.tan(sun.el), 2)} m. No modules are placed in the obstacle, its clearance or its shadow.</div>
+    <div class="note">${R.mode === 'window' || R.mode === 'both' ? `Dark area on the map = its shadow during the no-shade window (${ruleLabel(R)}).` : 'Its shadow is handled by the annual shade map (step 4).'} Noon shadow length on ${mdLabel(R.md)}: ${fmt((Number(ob.height) || 0) / Math.tan(sun.el), 2)} m. No modules are placed in the obstacle or its clearance.</div>
     <div class="rowBtns"><button class="sbtn" id="obsEdit">✥ Edit corners</button></div>
     <button class="btn-primary go-btn" id="obsMore">＋ Add another obstacle</button>`;
   sh.classList.add('open'); renderSummary();
   const apply = () => { markDirty(); relayoutAll(); renderAll(); };
-  $('#closeSheet').onclick = () => closeSheet();
+  $('#closeSheet').onclick = () => { selectedObsId = null; openStep(3); };
   $('#sheetHandle').onclick = () => closeSheet();
-  $('#delObs').onclick = () => { project.obstacles = project.obstacles.filter(o => o.id !== id); closeSheet(); apply(); toast('Obstacle removed'); };
+  $('#delObs').onclick = () => { project.obstacles = project.obstacles.filter(o => o.id !== id); apply(); toast('Obstacle removed'); selectedObsId = null; openStep(3); };
   sh.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { const nt = obsType(b.dataset.t); ob.type = nt.k; ob.height = nt.h; ob.clearance = nt.c; apply(); openObstacle(id); });
   $('#obH').onchange = e => { const v = +e.target.value.replace(',', '.'); if (!isNaN(v)) { ob.height = Math.max(0, v); apply(); openObstacle(id); } };
   $('#obC').onchange = e => { const v = +e.target.value.replace(',', '.'); if (!isNaN(v)) { ob.clearance = Math.max(0, v); apply(); openObstacle(id); } };
@@ -1322,7 +1500,7 @@ function edCommit(){
     // ring size changed → per-edge parapets no longer line up
     if (a.settings.parapets && a.settings.parapets.length !== r.length) a.settings.parapets = r.map((_, j) => a.settings.parapets[j] || 0);
     if (a.settings.slopeEdge != null && a.settings.slopeEdge >= r.length) a.settings.slopeEdge = null;
-    if (a.modules?.length) { const res = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, { obstacles: project.obstacles, shadeWin: project.shadeWin || 0 }); a.modules = res.modules; a.orients = res.orients; a.stats = res.stats; a.manual = false; a.strings = null; }
+    if (a.modules?.length) { const res = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = res.modules; a.orients = res.orients; a.stats = res.stats; a.manual = false; a.strings = null; }
   } else relayoutAll();
   markDirty(); buildHandles(); renderAll(); edInfo();
 }
@@ -1532,7 +1710,7 @@ function runStrings(a){
 let strMarkers = [];
 function renderStringLabels(){
   strMarkers.forEach(m => m.remove()); strMarkers = [];
-  if (!project || mode !== 'idle' || !map || map.getZoom() < 18.3) return;
+  if (!project || mode !== 'idle' || viewCheck || !map || map.getZoom() < 18.3) return;
   project.areas.forEach(a => (a.strings?.list || []).forEach(s => {
     const ms = s.mods.map(i => a.modules[i]).filter(Boolean); if (!ms.length) return;
     const m = ms[Math.floor(ms.length / 2)], c = centroid(m);
@@ -1573,7 +1751,7 @@ function openElec(id){
   }).join('') : '';
   sh.innerHTML = `
     <div class="handle" id="sheetHandle"></div>
-    <div class="shead"><div><h3>🔌 Strings & inverters</h3><p>${esc(a.name)} · ${a.modules.length} × ${d ? d.p.pmax : ''} W = ${fmt(a.stats.kwp, 2)} kWp</p></div><div class="sp"></div><button class="sbtn" id="closeSheet">Done</button></div>
+    <div class="shead"><div><div class="stepTag">Step 9 · Strings</div><h3>🔌 Strings & inverters</h3><p>${esc(a.name)} · ${a.modules.length} × ${d ? d.p.pmax : ''} W = ${fmt(a.stats.kwp, 2)} kWp</p></div><div class="sp"></div><button class="sbtn" id="closeSheet">Done</button></div>
     ${others}
     <h4>① Site temperatures</h4>
     <div class="grid2">
@@ -1604,8 +1782,10 @@ function openElec(id){
     <h4>④ String plan</h4>
     ${perInv || '<div class="note">No strings.</div>'}
     <div class="note">Strings follow the rows in a serpentine path; colours match the map. Labels I1.M2.1 = inverter 1, MPPT 2, string 1 (zoom in to see them).</div>` : ''}
-    <div class="next"><span style="font-size:22px">🧵</span><div><b style="color:var(--txt)">Next: DC & AC cabling</b><br>Inverter/DB placement, cable routes, sizing and voltage drop.</div></div>`;
+    <div class="next"><span style="font-size:22px">🧵</span><div><b style="color:var(--txt)">Next: DC & AC cabling</b><br>Inverter/DB placement, cable routes, sizing and voltage drop.</div></div>
+    ${navFooter(9)}`;
   sh.classList.add('open'); renderSummary(); sh.scrollTop = top;
+  wireNav(sh); curStep = 'elec'; renderSteps();
   const redo = () => { runStrings(a); openElec(a.id); };
   $('#closeSheet').onclick = () => closeSheet(); $('#sheetHandle').onclick = () => closeSheet();
   sh.querySelectorAll('#elecTabs [data-a]').forEach(b => b.onclick = () => { sh.scrollTop = 0; openElec(b.dataset.a); });
@@ -1638,6 +1818,138 @@ function normInverter(r){
   return p;
 }
 // ELEC-END ============================================================
+
+// SHADE-START =========================================================
+const MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const mdLabel = md => { const [m, d] = String(md).split('-').map(Number); return `${d} ${MON3[(m || 12) - 1]}`; };
+const hLabel = h => { const m = Math.round(h * 60); return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); };
+function ruleLabel(r){
+  r = r || project.shade;
+  const win = `${mdLabel(r.md)}, ${hLabel(Math.min(r.from, r.to))}–${hLabel(Math.max(r.from, r.to))} solar time`;
+  return r.mode === 'window' ? `no shade on ${win}` : r.mode === 'annual' ? `annual shading loss ≤ ${r.maxLoss} %` : r.mode === 'both' ? `no shade on ${win} and annual loss ≤ ${r.maxLoss} %` : 'shading ignored (check afterwards)';
+}
+// Plane of the modules of an area (tilt, compass azimuth) — used to weight the sunlight
+function areaPlane(a){
+  const s = a.settings, lat = centroid(a.ring)[1], eq = lat >= 0 ? Math.PI : 0;
+  if (s.mount === 'tilted') return { tilt: (Number(s.tilt) || 0) * D2R, az: a.stats?.faceAz ?? eq };
+  if (+s.pitch > 0) return { tilt: (+s.pitch) * D2R, az: (Number(s.slopeAz) || 0) * D2R };
+  return { tilt: 0, az: eq };
+}
+// Clear-sky year sample: 21st of each month, every 30 min. Beam on the plane (Meinel model) + isotropic diffuse (≈ 10 % of DNI)
+function yearSamples(lat, plane){
+  const out = []; let tot = 0;
+  for (let m = 1; m <= 12; m++){
+    const dec = declination(doyOf(`${m}-21`));
+    for (let h = -7.75; h <= 7.75; h += 0.5){
+      const s = sunAt(lat, dec, h); if (s.el < 2 * D2R) continue;
+      const am = 1 / Math.sin(s.el), dni = 1353 * Math.pow(0.7, Math.pow(am, 0.678));
+      const cosI = Math.sin(s.el) * Math.cos(plane.tilt) + Math.cos(s.el) * Math.sin(plane.tilt) * Math.cos(s.az - plane.az);
+      const wb = dni * Math.max(0, cosI), wd = 0.1 * dni * (1 + Math.cos(plane.tilt)) / 2;
+      out.push({ ...s, wb, wd }); tot += wb + wd;
+    }
+  }
+  return { samples: out, tot };
+}
+// Shadow casters (obstacles + parapets of every area) in local metres of P
+function casters(P){
+  const list = [];
+  (project.obstacles || []).forEach(ob => { const h = +ob.height || 0; if (h > 0) list.push({ k: 'o', pts: ob.ring.map(P.fwd), h }); });
+  project.areas.forEach(x => (x.settings.parapets || []).forEach((hh, i) => { const h = +hh || 0; if (h > 0 && i < x.ring.length) list.push({ k: 'p', pts: [P.fwd(x.ring[i]), P.fwd(x.ring[(i + 1) % x.ring.length])], h }); }));
+  return list;
+}
+function casterShadow(c, sun){
+  const L = c.h / Math.tan(sun.el), v = [-Math.sin(sun.az) * L, -Math.cos(sun.az) * L];
+  if (c.k === 'p'){ const [p, q] = c.pts; return [p, q, [q[0] + v[0], q[1] + v[1]], [p[0] + v[0], p[1] + v[1]]]; }
+  return convexHull(c.pts.concat(c.pts.map(p => [p[0] + v[0], p[1] + v[1]])));
+}
+// Annual shade map of one roof area: share of the yearly sunlight on the module plane lost to shading, per grid cell
+const shadeCache = {};
+function shadeGridFor(a){
+  const key = JSON.stringify([a.ring, project.obstacles, project.areas.map(x => [x.ring, x.settings.parapets]), a.settings.mount, a.settings.tilt, a.settings.pitch, a.settings.slopeAz]);
+  const c = shadeCache[a.id]; if (c && c.key === key) return c;
+  const O = centroid(a.ring), P = makeProj(O), ring = a.ring.map(P.fwd), bb = bboxOf(ring);
+  const A = areaM2(ring), cs = A > 4000 ? 1 : A > 1200 ? 0.75 : 0.5;
+  const x0 = bb.x0, y0 = bb.y0, nx = Math.max(1, Math.ceil((bb.x1 - x0) / cs)), ny = Math.max(1, Math.ceil((bb.y1 - y0) / cs));
+  const inside = new Uint8Array(nx * ny), shaded = new Float64Array(nx * ny), stamp = new Int32Array(nx * ny).fill(-1);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) if (pip([x0 + (i + 0.5) * cs, y0 + (j + 0.5) * cs], ring)) inside[j * nx + i] = 1;
+  const { samples, tot } = yearSamples(O[1], areaPlane(a)), cl = casters(P);
+  samples.forEach((sun, si) => {
+    if (sun.wb <= 0) return;
+    cl.forEach(cc => {
+      const sh = casterShadow(cc, sun), b = bboxOf(sh);
+      const i0 = Math.max(0, Math.floor((b.x0 - x0) / cs)), i1 = Math.min(nx - 1, Math.floor((b.x1 - x0) / cs));
+      const j0 = Math.max(0, Math.floor((b.y0 - y0) / cs)), j1 = Math.min(ny - 1, Math.floor((b.y1 - y0) / cs));
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++){
+        const k = j * nx + i; if (!inside[k] || stamp[k] === si) continue;
+        if (pip([x0 + (i + 0.5) * cs, y0 + (j + 0.5) * cs], sh)){ stamp[k] = si; shaded[k] += sun.wb; }
+      }
+    });
+  });
+  const loss = new Float32Array(nx * ny); for (let k = 0; k < loss.length; k++) loss[k] = inside[k] ? shaded[k] / tot : 0;
+  let nIn = 0, nOk = 0; const thr = (project.shade.maxLoss || 5) / 100;
+  for (let k = 0; k < loss.length; k++) if (inside[k]){ nIn++; if (loss[k] <= thr) nOk++; }
+  return (shadeCache[a.id] = { key, P, x0, y0, cs, nx, ny, inside, loss, okShare: nIn ? nOk / nIn : 1 });
+}
+function lossAt(g, x, y){ const i = Math.floor((x - g.x0) / g.cs), j = Math.floor((y - g.y0) / g.cs); if (i < 0 || j < 0 || i >= g.nx || j >= g.ny) return 0; return g.loss[j * g.nx + i]; }
+// Options for the layout engine from the project's shading rule
+function layoutOpts(a){
+  const rule = project.shade || DEFAULT_RULE, o = { obstacles: project.obstacles, rule };
+  if (rule.mode === 'annual' || rule.mode === 'both'){ const g = shadeGridFor(a), thr = (Number(rule.maxLoss) || 5) / 100; o.shadeOk = (x, y) => lossAt(g, x, y) <= thr + 1e-9; }
+  return o;
+}
+let showShadeMap = false;
+function renderShadeMap(){
+  if (!mapReady) return;
+  const f = [];
+  if (showShadeMap && project) project.areas.forEach(a => {
+    const g = shadeGridFor(a), P = g.P;
+    for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++){
+      const k = j * g.nx + i; if (!g.inside[k] || g.loss[k] < 0.005) continue;
+      const x = g.x0 + i * g.cs, y = g.y0 + j * g.cs;
+      f.push({ type: 'Feature', properties: { l: g.loss[k] * 100 }, geometry: { type: 'Polygon', coordinates: [[[x, y], [x + g.cs, y], [x + g.cs, y + g.cs], [x, y + g.cs], [x, y]].map(P.inv)] } });
+    }
+  });
+  map.getSource('shadeMap').setData({ type: 'FeatureCollection', features: f });
+}
+
+// Check: annual shading loss per module (obstacles, parapets and row-to-row), clear-sky weighted.
+// Conservative: a module counts as fully shaded in a time step when any shadow touches it (tilted rows: its lower edge).
+function runCheck(done){
+  const O = sunSite(); if (!O) return;
+  const per = project.areas.map(a => ({ a, plane: areaPlane(a), shaded: new Float64Array(a.modules?.length || 0) }));
+  const lat = O[1], months = [...Array(12).keys()];
+  const totals = per.map(() => 0);
+  const step = () => {
+    const m = months.shift();
+    if (m == null){
+      project.check = { at: Date.now(), rule: ruleLabel(), areas: {} };
+      per.forEach((x, ai) => {
+        const L = Array.from(x.shaded, v => totals[ai] ? v / totals[ai] * 100 : 0);
+        const mean = L.length ? L.reduce((p, q) => p + q, 0) / L.length : 0;
+        project.check.areas[x.a.id] = { sig: sigOf(x.a), losses: L.map(v => Math.round(v * 10) / 10), mean, max: L.length ? Math.max(...L) : 0, n5: L.filter(v => v > 5).length };
+      });
+      markDirty(); done && done(); return;
+    }
+    const dec = declination(doyOf(`${m + 1}-21`));
+    for (let h = -7.75; h <= 7.75; h += 0.5){
+      const s = sunAt(lat, dec, h); if (s.el < 2 * D2R) continue;
+      const am = 1 / Math.sin(s.el), dni = 1353 * Math.pow(0.7, Math.pow(am, 0.678));
+      const sc = sunScene(s, O), hit = new Set(sc.shadedKeys);
+      per.forEach((x, ai) => {
+        const cosI = Math.sin(s.el) * Math.cos(x.plane.tilt) + Math.cos(s.el) * Math.sin(x.plane.tilt) * Math.cos(s.az - x.plane.az);
+        const wb = dni * Math.max(0, cosI), wd = 0.1 * dni * (1 + Math.cos(x.plane.tilt)) / 2;
+        totals[ai] += wb + wd;
+        const idx = project.areas.indexOf(x.a);
+        for (let mi = 0; mi < x.shaded.length; mi++) if (hit.has(idx + ':' + mi)) x.shaded[mi] += wb;
+      });
+    }
+    setTimeout(step, 0);
+  };
+  step();
+}
+const sigOf = a => (a.modules?.length || 0) + ':' + (a.modules?.[0]?.[0] || []).join(',') + ':' + JSON.stringify(project.obstacles.map(o => [o.ring[0], o.height])) + ':' + JSON.stringify(a.settings.parapets || []);
+const lossColor = v => v < 1 ? '#2EE6A8' : v < 3 ? '#9BE15D' : v < 5 ? '#FFD23F' : v < 10 ? '#FF9F1C' : '#FF5470';
+// SHADE-END ===========================================================
 
 // SUN-START ===========================================================
 // NOAA solar position (≈0.1° accuracy). t: UTC ms. Returns radians: el (geometric), az (compass, 0 = N, π/2 = E)
@@ -1716,7 +2028,7 @@ function sunScene(sun, O){
   // spatial grid over shadows
   const cell = 4, grid = new Map(), cells = (bb, fn) => { for (let x = Math.floor(bb.x0 / cell); x <= Math.floor(bb.x1 / cell); x++) for (let y = Math.floor(bb.y0 / cell); y <= Math.floor(bb.y1 / cell); y++) fn(x + ',' + y); };
   shadows.forEach((s, i) => { s.bb = bboxOf(s.pts); cells(s.bb, c => { let l = grid.get(c); if (!l) grid.set(c, l = []); l.push(i); }); });
-  const shaded = [];
+  const shaded = [], shadedKeys = [];
   targets.forEach(t => {
     const bb = bboxOf(t.pts), seen = new Set(); let hit = false;
     cells(bb, c => {
@@ -1728,9 +2040,9 @@ function sunScene(sun, O){
         if (overlaps(t.pts, s.pts)){ hit = true; return; }
       }
     });
-    if (hit) shaded.push(t.ll);
+    if (hit){ shaded.push(t.ll); shadedKeys.push(t.key); }
   });
-  return { shadows: shadows.map(s => s.pts.map(P.inv)), shaded, total: targets.length, P };
+  return { shadows: shadows.map(s => s.pts.map(P.inv)), shaded, shadedKeys, total: targets.length, P };
 }
 
 // Sun path diagram (Cartesian: azimuth × elevation). Curves = 21st of each month, loops = clock hours (analemmas).
@@ -1833,7 +2145,7 @@ function enterSun(){
   if (!project || !sunSite()) return toast('First find the site: search or use your location');
   exitDraw(true); closeSheet(); mode = 'sun'; selectedObsId = null;
   // older tilted layouts don't know which way they face — recompute once
-  project.areas.forEach(a => { if (a.modules?.length && a.settings.mount === 'tilted' && a.stats && a.stats.faceAz == null){ const r = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, { obstacles: project.obstacles, shadeWin: project.shadeWin || 0 }); a.modules = r.modules; a.orients = r.orients; a.stats = r.stats; } });
+  project.areas.forEach(a => { if (a.modules?.length && a.settings.mount === 'tilted' && a.stats && a.stats.faceAz == null){ const r = computeLayout(a.ring, panelById(a.settings.panelId), a.settings, layoutOpts(a)); a.modules = r.modules; a.orients = r.orients; a.stats = r.stats; } });
   if (!sunSt.date) sunSt.date = todayStr();
   const O = sunSite(), tz = sunTz(O), now = new Date();
   // start at the site's current clock time if the sun is up, else at solar noon
