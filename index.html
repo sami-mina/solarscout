@@ -222,6 +222,8 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
 .mini{display:flex;gap:6px}.mini button{flex:none!important;padding:0 12px}
 .rowBtns{display:flex;gap:8px;margin-top:12px}.rowBtns .sbtn{flex:1;justify-content:center;height:42px}
 .types.rule button.on{border-color:var(--sun);background:rgba(255,176,32,.14)}
+#lossLegend{position:absolute;left:10px;top:calc(var(--st) + 172px);white-space:nowrap;z-index:4;display:none;align-items:center;gap:6px;height:34px;padding:0 10px;border-radius:12px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);font-size:11px;font-weight:600;color:var(--txt)}
+#lossLegend i{font-style:normal;font-size:13px}
 .stepTag{font-size:10.5px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:var(--sun);margin-bottom:3px}
 .navRow{display:flex;gap:10px;margin-top:22px;position:sticky;bottom:0;background:#10173A;padding:10px 0 4px}
 .navRow button{flex:1;height:48px;border-radius:14px;font-weight:700;font-size:14px;background:rgba(255,255,255,.08);border:1px solid var(--line)}
@@ -256,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.8 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.9 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -299,6 +301,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
     </g></svg>
   </button>
   <div id="summary"></div>
+  <button id="lossLegend" style="display:none"></button>
 
   <div class="fabs" id="fabs">
     <button class="fab sunf" id="btnSun" title="Sun path &amp; shading"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFB020" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg></button>
@@ -1045,7 +1048,7 @@ const STEPS = [
   { n: 5, k: 'mount', t: 'Mounting' }, { n: 6, k: 'module', t: 'Module' }, { n: 7, k: 'layout', t: 'Layout' }, { n: 8, k: 'check', t: 'Check' },
   { n: 9, k: 'elec', t: 'Strings' }, { n: 10, k: 'cable', t: 'Cabling' }, { n: 11, k: 'results', t: 'Results' }
 ];
-let curStep = 'site', viewCheck = false;
+let curStep = 'site', viewCheck = false, keepLoss = false;
 const lat0 = a => centroid(a.ring)[1];
 function stepDone(k){
   const p = project; if (!p) return false;
@@ -1076,7 +1079,7 @@ function openStep(n){
   if (mode === 'sun') exitSun(true);
   if (mode === 'edit' || mode === 'mods') exitEdit(true);
   if (mode === 'draw') exitDraw(true);
-  viewCheck = st.k === 'check'; viewCab = st.k === 'cable';
+  viewCheck = st.k === 'check' || (keepLoss && !['elec', 'cable'].includes(st.k)); if (st.k === 'check') keepLoss = true; if (['elec', 'cable'].includes(st.k)) keepLoss = false; viewCab = st.k === 'cable';
   curStep = st.k;
   const needArea = ['roof', 'mount', 'module', 'layout', 'check', 'elec', 'cable', 'results'].includes(st.k);
   if (st.k !== 'site' && !project.location && map.getZoom() < 15){ toast('Step 1 first: find the site'); return openStep(1); }
@@ -1225,7 +1228,14 @@ function renderAll(){
   else if (mode !== 'draw' && mode !== 'mods') renderEdgeLabels(sel ? sel.ring : [], true, !!sel);
   else if (mode === 'mods') renderEdgeLabels([], true, false);
   $('#obsLbl').style.display = project.areas.length && !(project.obstacles || []).length ? '' : 'none';
-  renderStringLabels(); renderShadeMap(); renderCables();
+  renderStringLabels(); renderShadeMap(); renderCables(); renderLossLegend();
+}
+function renderLossLegend(){
+  const el = $('#lossLegend'), has = project && project.check && project.areas.some(a => a.modules?.length && project.check.areas?.[a.id]?.sig === sigOf(a));
+  const on = viewCheck && has && !$('#sheet').classList.contains('open') && mode === 'idle';
+  el.style.display = on ? 'flex' : 'none'; if (!on) return;
+  el.innerHTML = `Loss % ${[['#2EE6A8', '<1'], ['#9BE15D', '1–3'], ['#FFD23F', '3–5'], ['#FF9F1C', '5–10'], ['#FF5470', '>10']].map(([c, l]) => `<span style="color:${c}">■</span>${l}`).join(' ')} <i>✕</i>`;
+  el.onclick = () => { keepLoss = false; viewCheck = false; renderAll(); };
 }
 function renderDraft(){
   if (!mapReady) return;
@@ -1302,6 +1312,10 @@ function onMapClick(e){
   const fo = map.queryRenderedFeatures(e.point, { layers: ['obs-fill'] });
   if (fo.length){ openObstacle(fo[0].properties.id); return; }
   const f = map.queryRenderedFeatures(e.point, { layers: ['modules-fill', 'areas-fill'] });
+  if (viewCheck && f.length && f[0].layer.id === 'modules-fill'){
+    const a = areaById(f[0].properties.areaId), ck = project.check?.areas?.[a?.id];
+    if (ck && ck.sig === sigOf(a)){ const i = f[0].properties.i, v = ck.losses[i] || 0; toast(`${a.name} · module ${i + 1}: ${fmt(v, 1)} % annual shading loss`); return; }
+  }
   if (f.length){ selectedObsId = null; selectedAreaId = f[0].properties.areaId || f[0].properties.id; renderAll(); openPanels(); }
   else if (selectedAreaId || selectedObsId){ selectedAreaId = null; selectedObsId = null; closeSheet(); renderAll(); }
 }
@@ -1335,7 +1349,7 @@ function openPanels(){
   const k = ['roof', 'mount', 'module', 'layout'].includes(curStep) ? curStep : 'layout';
   openStep(STEPS.find(x => x.k === k).n);
 }
-function closeSheet(){ $('#sheet').classList.remove('open'); viewCheck = false; if (mode !== 'place') viewCab = false; if (selectedObsId){ selectedObsId = null; } if (mapReady && project) renderAll(); else renderSummary(); }
+function closeSheet(){ $('#sheet').classList.remove('open'); viewCheck = keepLoss; if (mode !== 'place') viewCab = false; if (selectedObsId){ selectedObsId = null; } if (mapReady && project) renderAll(); else renderSummary(); }
 function seg(key, opts, val){ return `<div class="seg" data-seg="${key}">${opts.map(([v, t]) => `<button data-v="${v}" class="${v === val ? 'on' : ''}">${t}</button>`).join('')}</div>`; }
 function num(key, val, unit, ph=''){ return `<div class="inp"><input inputmode="decimal" data-num="${key}" value="${val ?? ''}" placeholder="${ph}"><span>${unit}</span></div>`; }
 function renderSheet(keepScroll){
