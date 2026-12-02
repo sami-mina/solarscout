@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.11 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.1 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -1002,7 +1002,7 @@ function buildMap(){
     map.addLayer({ id: 'draft-line', type: 'line', source: 'draft', filter: ['==', '$type', 'LineString'], paint: { 'line-color': '#FFB020', 'line-width': 3, 'line-dasharray': [2, 1] } });
     map.addLayer({ id: 'draft-pts', type: 'circle', source: 'draft', filter: ['==', '$type', 'Point'],
       paint: { 'circle-radius': ['case', ['get', 'first'], 10, 7], 'circle-color': ['case', ['get', 'first'], '#FFB020', '#ffffff'], 'circle-stroke-color': '#FF6B3D', 'circle-stroke-width': 2.5 } });
-    map.addLayer({ id: 'cables', type: 'line', source: 'cables', layout: { 'line-join': 'round' }, paint: { 'line-color': ['get', 'c'], 'line-width': 2.2, 'line-dasharray': ['case', ['==', ['get', 'k'], 1], ['literal', [2, 1]], ['literal', [1, 0]]] } });
+    map.addLayer({ id: 'cables', type: 'line', source: 'cables', layout: { 'line-join': 'round' }, paint: { 'line-color': ['get', 'c'], 'line-opacity': ['case', ['==', ['get', 'k'], 2], 0.75, 1], 'line-width': ['case', ['==', ['get', 'k'], 2], 1.3, 2.2], 'line-dasharray': ['case', ['==', ['get', 'k'], 1], ['literal', [2, 1]], ['==', ['get', 'k'], 2], ['literal', [1, 1.5]], ['literal', [1, 0]]] } });
     map.addLayer({ id: 'sun-ray', type: 'line', source: 'sunRay', paint: { 'line-color': '#FFD66B', 'line-width': 2.5, 'line-dasharray': [2, 1.5] } });
     mapReady = true;
     renderAll();
@@ -1335,7 +1335,7 @@ function updateDrawBar(){
 function onMapClick(e){
   if (mode === 'sun' || mode === 'edit') return;
   if (mode === 'mods') return meClick(e);
-  if (mode === 'place'){ const a = areaById(placeFor); mode = 'idle'; $('#fabs').style.display = 'flex'; if (a){ cabArea(a); a.cab.pos = [e.lngLat.lng, e.lngLat.lat]; a.cab.auto = false; markDirty(); openCabling(a.id); } return; }
+  if (mode === 'place'){ const a = areaById(placeFor); mode = 'idle'; $('#fabs').style.display = 'flex'; if (a){ cabArea(a); a.cab.pos = [e.lngLat.lng, e.lngLat.lat]; a.cab.auto = false; if (a.elec) runStrings(a); markDirty(); openCabling(a.id); } return; }
   if (mode === 'draw'){
     if (draft.length >= 3){
       const p0 = map.project(draft[0]);
@@ -1839,73 +1839,172 @@ function autoInvCount(kwp, inv, target){
   while (kwp / (n * inv.pac) > 1.5 || (inv.pdcMax && kwp / n > inv.pdcMax)) n++;
   return n;
 }
-// Auto design: inverter count, string length, strings per MPPT, physical grouping
+// ---- Stringing v2 ----------------------------------------------------
+// Rules: (1) string length from the min/max voltage method; (2) strings in parallel on one MPPT are identical
+// (same length, same face/plane); (3) different MPPTs are independent; (4) MPPT current limits; (5) both string
+// ends finish close together (U-folded strings), on the side facing the DC box.
+function stringGroups(a){
+  const g = {};
+  a.modules.forEach((_, i) => { const k = (a.faces || [])[i] === 'B' ? 'B' : 'A'; (g[k] = g[k] || []).push(i); });
+  const st = a.stats;
+  return Object.entries(g).map(([k, idx]) => ({ key: k, idx, label: a.settings.mount === 'ew' ? (k === 'A' ? compass(st.faceAz ?? 0) : compass(st.faceAz2 ?? 0)) + ' face' : 'all' }));
+}
+// Best (count, length) per MPPT for one group: maximise modules used, then fewest strings (longest strings)
+function allocGroup(G, mppts, nList){
+  let dp = new Map([[0, { s: 0, pick: [] }]]);
+  mppts.forEach((m, mi) => {
+    const nd = new Map(dp);
+    dp.forEach((v, t) => {
+      for (let c = 1; c <= m.cap; c++) for (const n of nList){
+        const t2 = t + c * n; if (t2 > G) continue;
+        const s2 = v.s + c, cur = nd.get(t2);
+        if (!cur || s2 < cur.s) nd.set(t2, { s: s2, pick: v.pick.concat([{ mi, c, n }]) });
+      }
+    });
+    dp = nd;
+  });
+  let bt = 0; dp.forEach((_, t) => { if (t > bt) bt = t; });
+  return dp.get(bt).pick.map(p => ({ ...mppts[p.mi], c: p.c, n: p.n }));
+}
+// U-folded physical strings for one group, in the order of `specs` (array of lengths)
+function buildStrings(a, idx, lengths, target){
+  const st = a.stats, P = makeProj(centroid(a.ring));
+  const ang = st.ang != null ? st.ang : (90 - st.rowBearing) * D2R, c = Math.cos(ang), s = Math.sin(ang);
+  const R = q => { const v = P.fwd(q); return [v[0] * c + v[1] * s, -v[0] * s + v[1] * c]; };
+  const pts = idx.map(i => { const q = a.modules[i].map(P.fwd), cx = (q[0][0] + q[2][0]) / 2, cy = (q[0][1] + q[2][1]) / 2; return { i, x: cx * c + cy * s, y: -cx * s + cy * c }; });
+  const T = R(target);
+  const rowH = Math.max(0.3, (st.depth || 1) * 0.5);
+  pts.sort((p, q) => p.y - q.y);
+  const rows = []; pts.forEach(p => { const r = rows[rows.length - 1]; if (r && Math.abs(p.y - r.y0) < rowH) r.list.push(p); else rows.push({ y0: p.y, list: [p] }); });
+  // rows nearest the DC box first, so the shortest home runs go to the first strings
+  const midX = pts.reduce((x, p) => x + p.x, 0) / Math.max(1, pts.length);
+  const fromRight = T[0] > midX;                     // string ends (open side of the U) face the DC box
+  rows.forEach(r => r.list.sort((p, q) => fromRight ? q.x - p.x : p.x - q.x));
+  if (Math.abs(T[1] - rows[0]?.y0) > Math.abs(T[1] - rows[rows.length - 1]?.y0)) rows.reverse();
+  const bands = []; for (let k = 0; k < rows.length; k += 2) bands.push({ A: rows[k].list, B: rows[k + 1] ? rows[k + 1].list : [], ia: 0, ib: 0 });
+  bands.forEach(bd => bd.free = bd.A.length + bd.B.length);
+  // best fit (longest strings first): each string goes into the band whose free space fits it most tightly
+  const home = lengths.map(() => -1);
+  lengths.map((n, k) => ({ n, k })).sort((x, y) => y.n - x.n).forEach(({ n, k }) => {
+    let bi = -1; bands.forEach((bd, i) => { if (bd.free >= n && (bi < 0 || bd.free < bands[bi].free)) bi = i; });
+    if (bi >= 0){ home[k] = bi; bands[bi].free -= n; }
+  });
+  const takeU = (bd, n) => {   // U-fold inside one band: half along row A, back along row B
+    const ra = bd.A.length - bd.ia, rb = bd.B.length - bd.ib;
+    let ka = Math.min(ra, Math.ceil(n / 2)), kb = Math.min(rb, n - ka); if (ka + kb < n) ka = Math.min(ra, n - kb);
+    const segA = bd.A.slice(bd.ia, bd.ia + ka), segB = bd.B.slice(bd.ib, bd.ib + kb); bd.ia += ka; bd.ib += kb;
+    return [...segA.map(p => p.i), ...segB.reverse().map(p => p.i)];
+  };
+  const out = lengths.map(() => null);
+  // place in band order (strings of one band next to each other, nearest the DC box first)
+  bands.forEach((bd, bi) => lengths.forEach((n, k) => { if (home[k] === bi) out[k] = takeU(bd, n); }));
+  // strings that did not fit in one band: use what is left, band after band
+  lengths.forEach((n, k) => {
+    if (out[k]) return;
+    const mods = [];
+    for (const bd of bands){ if (mods.length >= n) break; const left = bd.A.length - bd.ia + bd.B.length - bd.ib; if (left) mods.push(...takeU(bd, Math.min(left, n - mods.length))); }
+    out[k] = mods;
+  });
+  return out;
+}
+// Jumper cables: consecutive modules in a string that are not neighbours (row change, table gap, walkway)
+function stringJumpers(a, mods){
+  const P = makeProj(centroid(a.ring)), st = a.stats, reach = Math.max(st.along || 1.2, st.depth || 1.2) + 0.35;
+  const ctr = i => { const q = a.modules[i].map(P.fwd); return [(q[0][0] + q[2][0]) / 2, (q[0][1] + q[2][1]) / 2]; };
+  const j = [];
+  for (let k = 1; k < mods.length; k++){ const p = ctr(mods[k - 1]), q = ctr(mods[k]), d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d > reach) j.push(+(d - (st.along || 1.1) * 0.5).toFixed(2)); }
+  return j;
+}
 function designStrings(a){
   const e = a.elec, inv = invById(e.invId), p = panelById(a.settings.panelId), T0 = siteTemps();
   if (!inv || !a.modules?.length) return null;
   const tCell = T0.tMax + (Number(e.dT) || 0), T = moduleAtTemps(p, T0.tMin, tCell), lim = stringLimits(p, inv, T);
   const M = a.modules.length, kwp = M * p.pmax / 1000;
-  let nInv;
-  if (e.nInv === 'auto'){
-    nInv = autoInvCount(kwp, inv, Number(e.ratio) || 1.2);
-  } else nInv = Math.max(1, Math.round(+e.nInv));
+  const nInv = e.nInv === 'auto' ? autoInvCount(kwp, inv, Number(e.ratio) || 1.2) : Math.max(1, Math.round(+e.nInv));
   const slots = arr(inv.strings, inv.mppt), iscL = arr(inv.isc, inv.mppt);
-  const perMppt = slots.map((sl, j) => Math.max(0, Math.min(sl, Math.floor(iscL[j] / T.iscHot + 1e-9))));   // strings allowed per MPPT (current limit)
+  const perMppt = slots.map((sl, j) => Math.max(0, Math.min(sl, Math.floor(iscL[j] / T.iscHot + 1e-9))));
   const cap = nInv * perMppt.reduce((x, y) => x + y, 0);
-  let best = null;
-  const cands = [];
-  if (e.nPer !== 'auto' && +e.nPer > 0) cands.push(Math.round(+e.nPer));
-  else for (let n = lim.nMax; n >= Math.max(1, lim.nMin); n--) cands.push(n);
-  for (const n of cands){
-    let S = Math.min(Math.floor(M / n), cap);
-    // the busiest inverter must stay within its max PV power
-    if (inv.pdcMax) while (S > 0 && Math.ceil(S / nInv) * n * p.pmax / 1000 > inv.pdcMax + 1e-9) S--;
-    const used = S * n, busiest = Math.ceil(S / nInv) * n * p.pmax / 1000;
-    const score = used - (n > lim.nMppOk ? 0.5 : 0) - (busiest / inv.pac > 1.5 ? 0.3 : 0) - (S % nInv ? 0.05 : 0);
-    if (!best || score > best.score) best = { n, S, used, score };
-  }
-  if (!best || !best.S) return { inv, p, T, lim, nInv, kwp, strings: [], n: best ? best.n : 0, unstrung: M, tCell, perMppt, cap };
-  // spread strings over inverters, then MPPTs (balanced)
-  const order = serpentine(a), strings = [];
-  const load = Array.from({ length: nInv }, () => perMppt.map(() => 0));
-  for (let s = 0; s < best.S; s++){
-    let bi = -1, bj = -1, bl = Infinity;
-    for (let i = 0; i < nInv; i++){ const tot = load[i].reduce((x, y) => x + y, 0); for (let j = 0; j < perMppt.length; j++) if (load[i][j] < perMppt[j]){ const l = tot * 100 + load[i][j]; if (l < bl){ bl = l; bi = i; bj = j; } } }
-    load[bi][bj]++;
-    strings.push({ inv: bi, mppt: bj, mods: order.slice(s * best.n, (s + 1) * best.n) });
-  }
-  // number the strings per inverter/MPPT and colour them
+  const nList = [];
+  if (e.nPer !== 'auto' && +e.nPer > 0) nList.push(Math.round(+e.nPer));
+  else for (let n = lim.nMax; n >= Math.max(1, lim.nMin); n--) nList.push(n);
+  const base = { inv, p, T, lim, nInv, kwp, tCell, perMppt, cap, M };
+  if (!nList.length || lim.nMin > lim.nMax) return { ...base, strings: [], n: 0, unstrung: M, load: [], groups: [] };
+  // MPPT list (alternating inverters) shared out between groups in proportion to their modules
+  const all = []; perMppt.forEach((cp, j) => { for (let i = 0; i < nInv; i++) if (cp > 0) all.push({ inv: i, mppt: j, cap: cp }); });
+  const groups = stringGroups(a).filter(g => g.idx.length >= Math.min(...nList));
+  const share = groups.map(g => g.idx.length / groups.reduce((x, y) => x + y.idx.length, 0) * all.length);
+  const nM = share.map(x => Math.max(1, Math.floor(x)));
+  while (nM.reduce((x, y) => x + y, 0) > all.length){ const k = nM.indexOf(Math.max(...nM)); nM[k]--; }
+  while (nM.reduce((x, y) => x + y, 0) < all.length){ let k = 0, bd = -1; share.forEach((x, i) => { const d = x - nM[i]; if (d > bd){ bd = d; k = i; } }); nM[k]++; }
+  const assign = groups.map(() => []); { let gi = 0, left = [...nM]; all.forEach(m => { let tries = 0; while (left[gi % groups.length] <= 0 && tries++ < groups.length) gi++; const g = gi % groups.length; assign[g].push(m); left[g]--; gi++; }); }
+  // per group: identical strings per MPPT, pdcMax per inverter respected
+  const target = a.cab?.pos || [(a.ring[0][0] + a.ring[1][0]) / 2, (a.ring[0][1] + a.ring[1][1]) / 2];
+  let strings = [];
+  groups.forEach((g, gi) => {
+    let picks = allocGroup(g.idx.length, assign[gi], nList);
+    // balance: move single strings from the busiest inverter to a free / same-length MPPT on the lightest one
+    const invKw = i => picks.filter(x => x.inv === i).reduce((t, x) => t + x.c * x.n, 0);
+    for (let guard = 0; guard < 200 && nInv > 1; guard++){
+      const loads = [...Array(nInv).keys()].map(invKw), hi = loads.indexOf(Math.max(...loads)), lo = loads.indexOf(Math.min(...loads));
+      let moved = false;
+      for (const x of picks.filter(q => q.inv === hi).sort((u, v) => v.c - u.c)){
+        if (loads[hi] - loads[lo] <= x.n) break;
+        const tgt = assign[gi].filter(m => m.inv === lo).map(m => ({ m, pk: picks.find(q => q.inv === m.inv && q.mppt === m.mppt) }))
+          .find(o => !o.pk || (o.pk.n === x.n && o.pk.c < o.m.cap));
+        if (!tgt) continue;
+        if (tgt.pk) tgt.pk.c++; else picks.push({ ...tgt.m, c: 1, n: x.n });
+        if (--x.c === 0) picks.splice(picks.indexOf(x), 1);
+        moved = true; break;
+      }
+      if (!moved) break;
+    }
+    if (inv.pdcMax){ // trim the busiest inverter if needed
+      const kw = i => picks.filter(x => x.inv === i).reduce((s, x) => s + x.c * x.n, 0) * p.pmax / 1000;
+      for (let guard = 0; guard < 50; guard++){ const over = [...Array(nInv).keys()].find(i => kw(i) > inv.pdcMax + 1e-9); if (over == null) break; const x = picks.filter(q => q.inv === over).sort((u, v) => u.c - v.c)[0]; if (x.c > 1) x.c--; else picks.splice(picks.indexOf(x), 1); }
+    }
+    picks.sort((x, y) => x.inv - y.inv || x.mppt - y.mppt);
+    const specs = picks.flatMap(x => Array.from({ length: x.c }, () => ({ inv: x.inv, mppt: x.mppt, n: x.n, group: g.label })));
+    const phys = buildStrings(a, g.idx, specs.map(sp => sp.n), target);
+    specs.forEach((sp, k) => { sp.mods = phys[k] || []; });
+    strings = strings.concat(specs.filter(sp => sp.mods.length === sp.n));
+  });
   strings.sort((x, y) => x.inv - y.inv || x.mppt - y.mppt);
-  const cnt = {}; strings.forEach((s, k) => { const key = s.inv + '-' + s.mppt; cnt[key] = (cnt[key] || 0) + 1; s.k = cnt[key]; s.color = STR_COLORS[k % STR_COLORS.length]; s.label = `I${s.inv + 1}.M${s.mppt + 1}.${s.k}`; });
-  // keep strings physically contiguous: re-assign module groups in serpentine order to the sorted strings
-  strings.forEach((s, k) => s.mods = order.slice(k * best.n, (k + 1) * best.n));
-  return { inv, p, T, lim, nInv, kwp, strings, n: best.n, unstrung: M - best.used, tCell, perMppt, cap, load };
+  const cnt = {}; strings.forEach((s, k) => { const key = s.inv + '-' + s.mppt; cnt[key] = (cnt[key] || 0) + 1; s.k = cnt[key]; s.color = STR_COLORS[k % STR_COLORS.length]; s.label = `I${s.inv + 1}.M${s.mppt + 1}.${s.k}`; s.jumpers = stringJumpers(a, s.mods); });
+  const load = Array.from({ length: nInv }, () => perMppt.map(() => 0)); strings.forEach(s => load[s.inv][s.mppt]++);
+  const used = strings.reduce((x, s) => x + s.n, 0), ns = strings.map(s => s.n);
+  return { ...base, strings, n: ns.length ? Math.max(...ns) : 0, nLow: ns.length ? Math.min(...ns) : 0, unstrung: M - used, load, groups: groups.map((g, i) => ({ label: g.label, mods: g.idx.length, mppts: assign[i].length })) };
 }
 function elecChecks(d){
-  const out = [], { inv, p, T, lim, n } = d, ok = (c, t) => out.push({ c, t });
+  const out = [], { inv, p, T, lim } = d, ok = (c, t) => out.push({ c, t });
   if (!d.strings.length){ ok('x', lim.nMin > lim.nMax ? `No valid string length: needs ≥ ${lim.nMin} for the MPPT window but ≤ ${lim.nMax} for max voltage` : `Not enough modules for one string of ${Math.max(1, lim.nMin)}`); return out; }
-  const voc = n * T.vocCold, vmh = n * T.vmpHot, vmc = n * T.vmpCold;
-  ok(voc <= lim.vsys ? 'ok' : 'x', `Voc at ${siteTemps().tMin} °C: ${fmt(voc, 0)} V ≤ ${lim.vsys} V max system voltage`);
-  ok(vmh >= inv.vmpMin ? 'ok' : 'x', `Vmp at ${fmt(d.tCell, 0)} °C cell: ${fmt(vmh, 0)} V ≥ ${inv.vmpMin} V MPPT min`);
-  ok(vmc <= inv.vmpMax ? 'ok' : 'w', `Vmp cold: ${fmt(vmc, 0)} V ≤ ${inv.vmpMax} V MPPT max`);
-  ok(n * p.voc >= inv.vstart ? 'ok' : 'x', `Start-up: ${fmt(n * p.voc, 0)} V ≥ ${inv.vstart} V`);
+  const nHi = d.n, nLo = d.nLow || d.n, rng = nLo === nHi ? `${nHi}` : `${nLo}–${nHi}`;
+  ok(nHi * T.vocCold <= lim.vsys ? 'ok' : 'x', `Voc at ${siteTemps().tMin} °C (${nHi} mod): ${fmt(nHi * T.vocCold, 0)} V ≤ ${lim.vsys} V max system voltage`);
+  ok(nLo * T.vmpHot >= inv.vmpMin ? 'ok' : 'x', `Vmp at ${fmt(d.tCell, 0)} °C cell (${nLo} mod): ${fmt(nLo * T.vmpHot, 0)} V ≥ ${inv.vmpMin} V MPPT min`);
+  ok(nHi * T.vmpCold <= inv.vmpMax ? 'ok' : 'w', `Vmp cold (${nHi} mod): ${fmt(nHi * T.vmpCold, 0)} V ≤ ${inv.vmpMax} V MPPT max`);
+  ok(nLo * p.voc >= inv.vstart ? 'ok' : 'x', `Start-up (${nLo} mod): ${fmt(nLo * p.voc, 0)} V ≥ ${inv.vstart} V`);
+  // mismatch: parallel strings on one MPPT identical
+  const mm = {}; d.strings.forEach(s => { const k = s.inv + '-' + s.mppt; (mm[k] = mm[k] || new Set()).add(s.n + '|' + s.group); });
+  const bad = Object.values(mm).filter(x => x.size > 1).length;
+  ok(bad ? 'x' : 'ok', bad ? `${bad} MPPT(s) mix different strings in parallel` : `Parallel strings identical on every MPPT (length ${rng}, same face)`);
   const imaxL = arr(inv.imax, inv.mppt), iscL = arr(inv.isc, inv.mppt);
   let worstI = 0, worstIsc = 0, clip = false, over = false;
   (d.load || []).forEach(L => L.forEach((k, j) => { if (!k) return; const i1 = k * T.imp, i2 = k * T.iscHot; if (i1 > imaxL[j] + 1e-9) clip = true; if (i2 > iscL[j] + 1e-9) over = true; worstI = Math.max(worstI, i1 / imaxL[j]); worstIsc = Math.max(worstIsc, i2 / iscL[j]); }));
   ok(over ? 'x' : 'ok', `MPPT short-circuit current ≤ limit (worst ${fmt(worstIsc * 100, 0)} %)`);
   ok(clip ? 'w' : 'ok', clip ? `Imp above MPPT max input current on some MPPTs — current clipping` : `MPPT operating current OK (worst ${fmt(worstI * 100, 0)} %)`);
-  const kwpUsed = (n * d.strings.length) * p.pmax / 1000, ratio = kwpUsed / (d.nInv * inv.pac);
-  const perInv = Array.from({ length: d.nInv }, (_, i) => d.strings.filter(s => s.inv === i).length * n * p.pmax / 1000);
-  const hi = Math.max(...perInv), lo = Math.min(...perInv);
+  const kwOf = i => d.strings.filter(s => i == null || s.inv === i).reduce((x, s) => x + s.n, 0) * p.pmax / 1000;
+  const kwpUsed = kwOf(null), ratio = kwpUsed / (d.nInv * inv.pac);
+  const perInv = Array.from({ length: d.nInv }, (_, i) => kwOf(i)), hi = Math.max(...perInv), lo = Math.min(...perInv);
   ok(ratio > 1.5 || ratio < 0.8 ? 'w' : 'ok', `DC/AC ratio ${fmt(ratio, 2)} (${fmt(kwpUsed, 2)} kWp / ${fmt(d.nInv * inv.pac, 0)} kW)` + (d.nInv > 1 ? ` · per inverter ${fmt(lo / inv.pac, 2)}–${fmt(hi / inv.pac, 2)}` : ''));
   if (!lo) ok('w', 'An inverter has no strings — reduce the inverter count');
   if (inv.pdcMax) ok(hi <= inv.pdcMax + 1e-9 ? 'ok' : 'x', `Max PV power on one inverter ${fmt(hi, 2)} kWp ≤ ${inv.pdcMax} kWp`);
+  const jm = d.strings.reduce((x, s) => x + (s.jumpers?.length || 0), 0);
+  if (jm) ok('w', `${jm} jumper cable(s) needed where a string changes row / table (counted in step 10)`);
   if (d.unstrung) ok('w', `${d.unstrung} module(s) not in a string — remove them or change the inverter/string length`);
   return out;
 }
 function runStrings(a){
   const d = designStrings(a);
-  a.strings = d && d.strings.length ? { n: d.n, nInv: d.nInv, list: d.strings.map(s => ({ inv: s.inv, mppt: s.mppt, k: s.k, label: s.label, color: s.color, mods: s.mods })) } : null;
+  a.strings = d && d.strings.length ? { n: d.n, nInv: d.nInv, list: d.strings.map(s => ({ inv: s.inv, mppt: s.mppt, k: s.k, n: s.n, group: s.group, label: s.label, color: s.color, mods: s.mods, jumpers: s.jumpers })) } : null;
   markDirty(); renderAll(); return d;
 }
 // String labels on the map
@@ -1932,7 +2031,7 @@ function openElec(id){
     a.elec.invId = list.reduce((b, x) => cost(x) < cost(b) ? x : b, list[0]).id;
   }
   const T0 = siteTemps(), e = a.elec, d = designStrings(a);
-  if (d && (!a.strings || a.strings.n !== d.n || a.strings.list.length !== d.strings.length)) runStrings(a);
+  if (d && (!a.strings || a.strings.n !== d.n || a.strings.list.length !== d.strings.length || a.strings.list.some(s => s.n == null))) runStrings(a);
   const sh = $('#sheet'), top = sh.scrollTop;
   const invs = allInverters().map(x => `
     <div class="mod ${x.id === e.invId ? 'sel' : ''}" data-iid="${esc(x.id)}">
@@ -1949,7 +2048,8 @@ function openElec(id){
   const icon = c => c === 'ok' ? '<b style="color:var(--ok)">✓</b>' : c === 'w' ? '<b style="color:var(--sun)">!</b>' : '<b style="color:var(--danger)">✗</b>';
   const perInv = d && d.strings.length ? Array.from({ length: d.nInv }, (_, i) => {
     const ss = d.strings.filter(s => s.inv === i);
-    return `<div class="edgeRow" style="grid-template-columns:52px 1fr"><div class="e">INV ${i + 1}</div><div>${arr(d.inv.strings, d.inv.mppt).map((_, j) => { const k = ss.filter(s => s.mppt === j); return k.length ? `<span style="white-space:nowrap">MPPT${j + 1}: ${k.map(s => `<b style="color:${s.color}">${s.k}</b>`).join(' ')}</span>` : ''; }).filter(Boolean).join(' · ')}<small>${ss.length} string(s) × ${d.n} = ${fmt(ss.length * d.n * d.p.pmax / 1000, 2)} kWp</small></div></div>`;
+    const kw = ss.reduce((x, s) => x + s.n, 0) * d.p.pmax / 1000;
+    return `<div class="edgeRow" style="grid-template-columns:52px 1fr"><div class="e">INV ${i + 1}</div><div>${arr(d.inv.strings, d.inv.mppt).map((sl, j) => { const k = ss.filter(s => s.mppt === j); return `<div style="display:flex;justify-content:space-between;gap:6px;font-size:12.5px;padding:2px 0"><span>MPPT${j + 1} <span style="color:var(--muted)">(${k.length}/${sl} in)</span></span><span>${k.length ? `${k.map(s => `<b style="color:${s.color}">■</b>`).join('')} ${k.length} × ${k[0].n} mod${d.groups.length > 1 ? ' · ' + esc(k[0].group) : ''}` : '<span style="color:var(--muted)">—</span>'}</span></div>`; }).join('')}<small>${ss.length} string(s) = ${fmt(kw, 2)} kWp · DC/AC ${fmt(kw / d.inv.pac, 2)}</small></div></div>`;
   }).join('') : '';
   sh.innerHTML = `
     <div class="handle" id="sheetHandle"></div>
@@ -1976,14 +2076,14 @@ function openElec(id){
     ${d ? `
     <div class="stats">
       <div class="stat"><b>${d.lim.nMin}–${d.lim.nMax}</b><small>valid modules / string</small></div>
-      <div class="stat"><b>${d.strings.length} × ${d.n}</b><small>strings × modules</small></div>
+      <div class="stat"><b>${d.strings.length} × ${d.nLow && d.nLow !== d.n ? d.nLow + '–' + d.n : d.n}</b><small>strings × modules</small></div>
       <div class="stat"><b>${d.nInv}</b><small>inverter(s)</small></div>
     </div>
     <h4>③ Checks</h4>
     <div>${chk.map(x => `<div style="display:flex;gap:10px;font-size:13px;padding:6px 0;border-bottom:1px solid var(--line)"><span style="width:14px">${icon(x.c)}</span><span>${x.t}</span></div>`).join('')}</div>
     <h4>④ String plan</h4>
     ${perInv || '<div class="note">No strings.</div>'}
-    <div class="note">Strings follow the rows in a serpentine path; colours match the map. Labels I1.M2.1 = inverter 1, MPPT 2, string 1 (zoom in to see them).</div>` : ''}
+    <div class="note">Rules: parallel strings on one MPPT are identical (length and face); different MPPTs may differ to use every module. Strings are folded in a U so both ends finish on the same side, facing the DC box (step 10). Colours and wiring paths match the map; I1.M2.1 = inverter 1, MPPT 2, string 1.</div>` : ''}
 
     ${navFooter(9)}`;
   sh.classList.add('open'); renderSummary(); sh.scrollTop = top;
@@ -2033,107 +2133,143 @@ const RHO_DC = 0.0175 * (1 + 0.00393 * 50), RHO_AC = 0.0175 * (1 + 0.00393 * 50)
 const ktAC = t => { if (t <= 30) return 1; for (let i = 1; i < AC_KT.length; i++) if (t <= AC_KT[i][0]){ const [t0, k0] = AC_KT[i - 1], [t1, k1] = AC_KT[i]; return k0 + (k1 - k0) * (t - t0) / (t1 - t0); } return 0.71; };
 function cabProject(){ project.cab = Object.assign({ vdDC: 1, vdAC: 1.5, acAmb: null }, project.cab || {}); return project.cab; }
 function cabArea(a){
-  a.cab = Object.assign({ loc: 'roof', pos: null, extraDC: 0, acLen: 15, slack: 2 }, a.cab || {});
+  const old = a.cab || {};
+  a.cab = Object.assign({ pos: null, ciLen: old.loc === 'remote' ? Math.max(2, +old.extraDC || 10) : 2, acLen: 15, slack: 2, box: 'through', uniform: true }, old);
   if (!a.cab.pos){ const r = a.ring, m = [(r[0][0] + r[1][0]) / 2, (r[0][1] + r[1][1]) / 2]; a.cab.pos = m; a.cab.auto = true; }
   return a.cab;
 }
+const DC_SWITCH = [16, 20, 25, 32, 40, 50, 63, 80, 100, 125];
+const GPV_FUSE = [10, 12, 15, 16, 20, 25, 30, 32];
+const SPD_CLASS = [600, 800, 1000, 1100, 1200, 1500];
 function calcCabling(a){
   if (!a.strings?.list?.length || !a.elec) return null;
   const C = cabProject(), K = cabArea(a), inv = invById(a.elec.invId), p = panelById(a.settings.panelId);
   if (!inv) return null;
+  const T0 = siteTemps(), Tm = moduleAtTemps(p, T0.tMin, T0.tMax + (+a.elec.dT || 0));
   const P = makeProj(centroid(a.ring)), ang = a.stats.ang ?? (90 - a.stats.rowBearing) * D2R, ca = Math.cos(ang), sa = Math.sin(ang);
   const toR = ([x, y]) => [x * ca + y * sa, -x * sa + y * ca], fromR = ([x, y]) => P.inv([x * ca - y * sa, x * sa + y * ca]);
-  const T = toR(P.fwd(K.pos));
-  const ctr = m => toR(P.fwd(centroid(m)));
+  const T = toR(P.fwd(K.pos)), ctr = m => toR(P.fwd(centroid(m)));
   const route = Q => ({ len: Math.abs(Q[0] - T[0]) + Math.abs(Q[1] - T[1]), path: [fromR(Q), fromR([T[0], Q[1]]), fromR(T)] });
-  const extra = K.loc === 'remote' ? Math.max(0, +K.extraDC || 0) : 0, slack = Math.max(0, +K.slack || 0);
+  const slack = Math.max(0, +K.slack || 0), ci = Math.max(0, +K.ciLen || 0), through = K.box !== 'combine';
+  const VD = (L, I, S, V) => L * I * RHO_DC / S / V * 100;
   const strings = a.strings.list.map(s => {
     const ms = s.mods.map(i => a.modules[i]).filter(Boolean); if (!ms.length) return null;
     const A = route(ctr(ms[0])), B = route(ctr(ms[ms.length - 1]));
-    const lp = A.len + extra + slack / 2, ln = B.len + extra + slack / 2, L = lp + ln;
-    const V = ms.length * p.vmp, I = p.imp, Ireq = 1.25 * p.isc;
-    let S = null, vd = 0;
-    for (const sec of [4, 6, 10, 16]){ vd = L * I * RHO_DC / sec / V * 100; if (DC_IZ[sec] >= Ireq && vd <= C.vdDC + 1e-9){ S = sec; break; } }
-    const fail = !S; if (fail){ S = 16; vd = L * I * RHO_DC / 16 / V * 100; }
-    return { label: s.label, color: s.color, inv: s.inv, mppt: s.mppt, n: ms.length, lp, ln, L, S, vd, fail, paths: [A.path, B.path] };
+    const lp = A.len + slack / 2, ln = B.len + slack / 2, jl = (s.jumpers || []).reduce((x, y) => x + y, 0);
+    const n = s.n || ms.length;
+    // cable that carries this string's current all the way to the inverter input
+    const Lpath = lp + ln + jl + (through ? 2 * ci : 0);
+    return { ...s, n, lp, ln, jl, Lpath, V: n * p.vmp, I: p.imp, paths: [A.path, B.path], chain: s.mods.map(i => centroid(a.modules[i])) };
   }).filter(Boolean);
+  // section: smallest with ampacity ≥ 1.25 × Isc and ΔV ≤ limit on the farthest string (by ΔV), applied to all
+  const Ireq = 1.25 * p.isc, secs = [4, 6, 10, 16];
+  const worst = strings.reduce((w, s) => (!w || s.Lpath / s.V > w.Lpath / w.V) ? s : w, null);
+  const pickS = s => { for (const S of secs) if (DC_IZ[S] >= Ireq && VD(s.Lpath, s.I, S, s.V) <= C.vdDC + 1e-9) return S; return null; };
+  const Suni = pickS(worst);
+  strings.forEach(s => { const S = K.uniform !== false ? (Suni || 16) : (pickS(s) || 16); s.S = S; s.vd = VD(s.Lpath, s.I, S, s.V); s.fail = s.vd > C.vdDC + 1e-9; });
+  // DC box contents per inverter / MPPT
+  const byM = {}; strings.forEach(s => { const k = s.inv + '-' + s.mppt; (byM[k] = byM[k] || []).push(s); });
+  const vocMax = Math.max(...strings.map(s => s.n)) * Tm.vocCold;
+  const spd = SPD_CLASS.find(v => v >= vocMax) || 1500;
+  const mppts = Object.entries(byM).map(([k, ss]) => {
+    const [i, j] = k.split('-').map(Number), c = ss.length, Isw = 1.25 * p.isc * c;
+    const sw = DC_SWITCH.find(x => x >= Isw - 1e-9) || DC_SWITCH[DC_SWITCH.length - 1];
+    const fuse = c >= 3 ? (GPV_FUSE.find(x => x >= 1.5 * p.isc) || 32) : null;
+    // combine mode: one cable pair from the box to the MPPT carrying c strings
+    let Sc = null, vdc = 0;
+    if (!through){ const I = c * p.imp, V = ss[0].n * p.vmp; for (const S of [4, 6, 10, 16, 25, 35]){ vdc = 2 * ci * I * RHO_DC / S / V * 100; if ((DC_IZ[S] || S * 7) >= 1.25 * c * p.isc && vdc + Math.max(...ss.map(x => x.vd)) <= C.vdDC + 1e-9){ Sc = S; break; } } if (!Sc){ Sc = 35; vdc = 2 * ci * I * RHO_DC / 35 / V * 100; } }
+    return { inv: i, mppt: j, c, n: ss[0].n, sw, fuse, Sc, vdc };
+  }).sort((x, y) => x.inv - y.inv || x.mppt - y.mppt);
   // AC: one feeder per inverter to the PV AC board
-  const amb = C.acAmb != null && C.acAmb !== '' ? +C.acAmb : siteTemps().tMax, kt = ktAC(amb);
+  const amb = C.acAmb != null && C.acAmb !== '' ? +C.acAmb : T0.tMax, kt = ktAC(amb);
   const Iac = inv.smax * 1000 / (Math.sqrt(3) * 400), In = BREAKERS.find(b => b >= 1.25 * Iac - 1e-9) || BREAKERS[BREAKERS.length - 1];
   const Lac = Math.max(1, +K.acLen || 1);
   let Sac = null, vdac = 0;
   for (const sec of Object.keys(AC_IZ).map(Number)){ vdac = Math.sqrt(3) * Iac * Lac * RHO_AC / sec / 400 * 100; if (AC_IZ[sec] * kt >= In && vdac <= C.vdAC + 1e-9){ Sac = sec; break; } }
   const acFail = !Sac; if (acFail){ Sac = 240; vdac = Math.sqrt(3) * Iac * Lac * RHO_AC / 240 / 400 * 100; }
   const nInv = a.strings.nInv || 1;
-  // DC fuses: needed when 3+ strings are paralleled on one MPPT (IEC 62548)
-  const perMppt = {}; strings.forEach(s => { const k = s.inv + '-' + s.mppt; perMppt[k] = (perMppt[k] || 0) + 1; });
-  const fuses = Object.values(perMppt).some(k => k >= 3);
   // BOM
-  const dcBySec = {}; strings.forEach(s => dcBySec[s.S] = (dcBySec[s.S] || 0) + s.L);
-  return { inv, p, strings, amb, kt, Iac, In, Lac, Sac, vdac, acFail, nInv, fuses, dcBySec, acTotal: Lac * nInv, T: fromR(T) };
+  const dcBySec = {}; strings.forEach(s => dcBySec[s.S] = (dcBySec[s.S] || 0) + s.lp + s.ln + s.jl + (through ? 2 * ci : 0));
+  if (!through) mppts.forEach(m => dcBySec[m.Sc] = (dcBySec[m.Sc] || 0) + 2 * ci);
+  const nJ = strings.reduce((x, s) => x + (s.jumpers?.length || 0), 0);
+  return { inv, p, strings, worst, Suni, through, ci, mppts, spd, vocMax, amb, kt, Iac, In, Lac, Sac, vdac, acFail, nInv, fuses: mppts.some(m => m.fuse), dcBySec, nJ, acTotal: Lac * nInv, T: fromR(T) };
 }
 let viewCab = false;
 function renderCables(){
   if (!mapReady) return;
-  const f = [];
-  if (viewCab && project) project.areas.forEach(a => { const c = calcCabling(a); if (!c) return; c.strings.forEach(s => s.paths.forEach((pth, k) => f.push({ type: 'Feature', properties: { c: s.color, k }, geometry: { type: 'LineString', coordinates: pth } }))); });
+  const f = [], showChain = viewCab || (curStep === 'elec' && $('#sheet').classList.contains('open'));
+  if ((viewCab || showChain) && project) project.areas.forEach(a => {
+    if (showChain) (a.strings?.list || []).forEach(s => { const ch = s.mods.map(i => a.modules[i]).filter(Boolean).map(centroid); if (ch.length > 1) f.push({ type: 'Feature', properties: { c: '#FFFFFF', k: 2 }, geometry: { type: 'LineString', coordinates: ch } }); });
+    if (viewCab){ const c = calcCabling(a); if (!c) return; c.strings.forEach(s => s.paths.forEach((pth, k) => f.push({ type: 'Feature', properties: { c: s.color, k }, geometry: { type: 'LineString', coordinates: pth } }))); }
+  });
   map.getSource('cables').setData({ type: 'FeatureCollection', features: f });
   invMarkers.forEach(m => m.remove()); invMarkers = [];
-  if (project) project.areas.forEach(a => { if (!a.cab?.pos || !a.strings) return; if (!viewCab && a.cab.auto) return;
+  if (project && viewCab) project.areas.forEach(a => { if (!a.cab?.pos || !a.strings) return;
     const el = document.createElement('div'); el.className = 'edgeLbl'; el.style.cssText = 'background:#FFB020;color:#1B0E00;border-color:#fff;font-size:12px';
-    el.textContent = a.cab.loc === 'remote' ? '⬇ riser' : `▣ INV×${a.strings.nInv || 1}`;
+    el.textContent = `⊞ DC box${a.cab.auto ? ' (not placed)' : ''}`;
     invMarkers.push(new maplibregl.Marker({ element: el }).setLngLat(a.cab.pos).addTo(map)); });
 }
 let invMarkers = [];
 function openCabling(id){
   const a = areaById(id || selectedAreaId) || project.areas.find(x => x.strings?.list?.length);
   if (!a || !a.strings?.list?.length) { toast('Design the strings first (step 9)'); return openStep(9); }
+  if (a.strings.list.some(s => s.n == null)) runStrings(a);
   selectedAreaId = a.id; viewCab = true; curStep = 'cable';
   const C = cabProject(), K = cabArea(a), r = calcCabling(a);
   const others = project.areas.filter(x => x.strings?.list?.length).length > 1 ? `<div class="seg" style="margin:10px 0 0" id="cabTabs">${project.areas.filter(x => x.strings?.list?.length).map(x => `<button data-a="${x.id}" class="${x.id === a.id ? 'on' : ''}">${esc(x.name)}</button>`).join('')}</div>` : '';
-  const dcRows = r.strings.map(s => `<div class="edgeRow" style="grid-template-columns:70px 1fr 64px"><div class="e" style="color:${s.color}">${s.label}</div><div>${fmt(s.L, 0)} m (+${fmt(s.lp, 0)} / −${fmt(s.ln, 0)})<small>${s.n} mod · ΔV ${fmt(s.vd, 2)} %${s.fail ? ' · over limit' : ''}</small></div><div style="text-align:right;font-weight:800;color:${s.fail ? 'var(--danger)' : 'var(--txt)'}">${s.S} mm²</div></div>`).join('');
+  const dcRows = r.strings.map(s => `<div class="edgeRow" style="grid-template-columns:70px 1fr 64px"><div class="e" style="color:${s.color}">${s.label}</div><div>${fmt(s.lp, 0)} + ${fmt(s.ln, 0)} m${s.jl ? ` + jumpers ${fmt(s.jl, 1)} m` : ''}${r.through && r.ci ? ` + box→inv ${fmt(2 * r.ci, 0)} m` : ''}<small>${s.n} mod · ΔV ${fmt(s.vd, 2)} %${s === r.worst ? ' · <b style="color:var(--sun)">farthest</b>' : ''}${s.fail ? ' · over limit' : ''}</small></div><div style="text-align:right;font-weight:800;color:${s.fail ? 'var(--danger)' : 'var(--txt)'}">${s.S} mm²</div></div>`).join('');
+  const boxRows = r.mppts.map(m => `<div class="edgeRow" style="grid-template-columns:70px 1fr"><div class="e">I${m.inv + 1}.M${m.mppt + 1}</div><div>${m.c} × ${m.n} mod · DC switch <b>${m.sw} A</b>${m.fuse ? ` · gPV fuses <b>${m.fuse} A</b> × ${m.c * 2}` : ''}${!r.through ? ` · out ${m.Sc} mm² (ΔV ${fmt(m.vdc, 2)} %)` : ''}<small>switch ≥ 1.25 × Isc × ${m.c} = ${fmt(1.25 * r.p.isc * m.c, 1)} A · rated ≥ ${fmt(r.vocMax, 0)} V DC</small></div></div>`).join('');
+  const nIn = r.strings.length, nOut = r.through ? r.strings.length : r.mppts.length;
   const bom = [...Object.entries(r.dcBySec).map(([sec, L]) => `H1Z2Z2-K 1×${sec} mm² (red + black): <b>${fmt(L * 1.05, 0)} m</b>`),
-    `Cu XLPE ${r.Sac >= 16 ? '4' : '5'}×${r.Sac} mm²${r.Sac >= 16 ? ' + PE' : ''}: <b>${fmt(r.acTotal * 1.05, 0)} m</b> (${r.nInv} × ${fmt(r.Lac, 0)} m)`,
-    `MC4 connector pairs: <b>${r.strings.length * 2}</b> (string ends) · AC breaker ${r.In} A 4P × <b>${r.nInv}</b>`,
-    r.fuses ? 'DC string fuses: <b>required</b> (3+ strings on one MPPT)' : 'DC string fuses: not required (≤ 2 strings per MPPT)'];
+    r.nJ ? `of which jumper cables: <b>${r.nJ}</b> (${fmt(r.strings.reduce((x, s) => x + s.jl, 0), 1)} m)` : null,
+    `MC4 pairs: <b>${nIn * 2 + r.nJ * 2 + (r.through ? nIn * 2 : r.mppts.length * 2)}</b> (string ends, jumpers, box outputs)`,
+    `DC box: ${nIn} string input(s), ${nOut} output pair(s) · ${r.mppts.length} DC switch(es) · DC SPD Type 2, U<sub>cpv</sub> ≥ <b>${r.spd} V</b> × ${r.mppts.length}${r.fuses ? ` · gPV fuses ${r.mppts.filter(m => m.fuse).reduce((x, m) => x + m.c * 2, 0)}` : ' · no string fuses (≤ 2 strings per MPPT)'}`,
+    `Cu XLPE ${r.Sac >= 16 ? '4' : '5'}×${r.Sac} mm²${r.Sac >= 16 ? ' + PE' : ''}: <b>${fmt(r.acTotal * 1.05, 0)} m</b> (${r.nInv} × ${fmt(r.Lac, 0)} m) · AC breaker ${r.In} A 4P × <b>${r.nInv}</b>`].filter(Boolean);
   const sh = $('#sheet');
   sh.innerHTML = `
     <div class="handle" id="sheetHandle"></div>
-    <div class="shead"><div><div class="stepTag">Step 10 · Cabling</div><h3>🧵 DC & AC cabling</h3><p>${esc(a.name)} · ${r.strings.length} strings → ${r.nInv} × ${esc(r.inv.model)}</p></div><div class="sp"></div><button class="sbtn" id="closeSheet">✕</button></div>
+    <div class="shead"><div><div class="stepTag">Step 10 · Cabling</div><h3>🧵 DC & AC cabling</h3><p>${esc(a.name)} · ${r.strings.length} strings → DC box → ${r.nInv} × ${esc(r.inv.model)}</p></div><div class="sp"></div><button class="sbtn" id="closeSheet">✕</button></div>
     ${others}
-    <h4>① Inverter location</h4>
-    ${seg('loc', [['roof', 'On the roof'], ['remote', 'Inverter room (remote)']], K.loc)}
-    <div class="rowBtns"><button class="sbtn" id="cabPlace">📍 ${K.loc === 'remote' ? 'Place the cable riser' : 'Place the inverters'} on the map</button></div>
-    ${K.auto ? '<div class="note" style="color:var(--sun)">Position not set yet — using edge E1. Tap the button above, then tap the map.</div>' : ''}
+    <h4>① DC box (combiner)</h4>
+    <div class="rowBtns"><button class="sbtn" id="cabPlace">📍 Place the DC box on the map</button></div>
+    ${K.auto ? '<div class="note" style="color:var(--sun)">Not placed yet — using edge E1. Tap the button, then tap the map where the DC box goes (usually next to the inverters or at the cable riser).</div>' : ''}
+    <span class="lbl2">Box type</span>
+    ${seg('box', [['through', 'Pass-through (string → own input)'], ['combine', 'Combine per MPPT']], K.box)}
     <div class="grid2" style="margin-top:10px">
-      ${K.loc === 'remote' ? `<div><div class="inpLbl">Riser → inverter (one way)</div>${num('extraDC', K.extraDC, 'm')}</div>` : ''}
-      <div><div class="inpLbl">Inverter → AC board (per inverter)</div>${num('acLen', K.acLen, 'm')}</div>
+      <div><div class="inpLbl">DC box → inverter (one way)</div>${num('ciLen', K.ciLen, 'm')}</div>
+      <div><div class="inpLbl">Inverter → AC board</div>${num('acLen', K.acLen, 'm')}</div>
       <div><div class="inpLbl">Slack per string (total)</div>${num('slack', K.slack, 'm')}</div>
     </div>
+    <span class="lbl2">String cable size</span>
+    ${seg('uniform', [['on', 'One size, from the farthest string'], ['off', 'Per string']], K.uniform === false ? 'off' : 'on')}
     <h4>② Limits</h4>
     <div class="grid2">
-      <div><div class="inpLbl">Max ΔV DC</div>${num('vdDC', C.vdDC, '%')}</div>
+      <div><div class="inpLbl">Max ΔV DC (string → inverter)</div>${num('vdDC', C.vdDC, '%')}</div>
       <div><div class="inpLbl">Max ΔV AC</div>${num('vdAC', C.vdAC, '%')}</div>
     </div>
     <div class="grid2" style="margin-top:10px"><div><div class="inpLbl">AC cable ambient (empty = design high)</div>${num('acAmb', C.acAmb ?? '', '°C', String(siteTemps().tMax))}</div><div></div></div>
-    <h4>③ DC strings (home runs)</h4>
+    <h4>③ String home runs (+ / −)</h4>
     ${dcRows}
-    <div class="note">Route = along the rows then across to the ${K.loc === 'remote' ? 'riser' : 'inverters'} (both polarities). Section: smallest of 4/6/10/16 mm² with ampacity ≥ 1.25 × Isc and ΔV ≤ ${C.vdDC} % at Imp.</div>
-    <h4>④ AC feeders</h4>
+    <div class="note">Modules connect with their own leads; each string gets a + and a − cable from its two end modules to the DC box (route along the rows, then across). Jumpers are added where a string changes row or table. ${K.uniform !== false && r.worst ? `Section set by the farthest string <b style="color:var(--txt)">${r.worst.label}</b> (ΔV ${fmt(r.worst.vd, 2)} %) and used for all strings.` : ''} Ampacity ≥ 1.25 × Isc.</div>
+    <h4>④ DC box contents</h4>
+    ${boxRows}
+    <div class="note">DC SPD Type 2 per MPPT, U<sub>cpv</sub> ≥ max string Voc (${fmt(r.vocMax, 0)} V at ${siteTemps().tMin} °C). gPV fuses only with 3+ strings in parallel (1.5–2.4 × Isc, check the module's max series fuse). ${r.through ? 'Pass-through: each string keeps its own cable to its inverter input.' : 'Combine: strings of one MPPT are paralleled in the box, one cable pair to the inverter.'}</div>
+    <h4>⑤ AC feeders</h4>
     <div class="edgeRow" style="grid-template-columns:1fr 70px"><div>${r.nInv} × ${esc(r.inv.model)} · I<sub>max</sub> ${fmt(r.Iac, 1)} A · breaker <b>${r.In} A</b><small>${fmt(r.Lac, 0)} m · ΔV ${fmt(r.vdac, 2)} % · ambient ${fmt(r.amb, 0)} °C (k = ${fmt(r.kt, 2)})${r.acFail ? ' · over limit even at 240 mm²' : ''}</small></div><div style="text-align:right;font-weight:800">${r.Sac} mm²</div></div>
-    <div class="note">Breaker ≥ 1.25 × inverter max output current; cable ampacity × temperature factor ≥ breaker rating, then ΔV check at 400 V, cos φ = 1. Grouping factors not applied.</div>
-    <h4>⑤ Bill of materials</h4>
-    <div class="note" style="font-size:12.5px;line-height:1.8;margin:0">${bom.join('<br>')}<br><span style="color:var(--muted)">Lengths +5 % for cutting/waste.</span></div>
+    <div class="note">Breaker ≥ 1.25 × inverter max output current; cable ampacity × temperature factor ≥ breaker rating, then ΔV at 400 V, cos φ = 1. Grouping factors not applied.</div>
+    <h4>⑥ Bill of materials</h4>
+    <div class="note" style="font-size:12.5px;line-height:1.8;margin:0">${bom.join('<br>')}<br><span style="color:var(--muted)">Cable lengths +5 % for cutting/waste.</span></div>
     ${navFooter(10)}`;
   sh.scrollTop = 0; sh.classList.add('open');
   $('#closeSheet').onclick = () => closeSheet(); $('#sheetHandle').onclick = () => closeSheet(); wireNav(sh);
   sh.querySelectorAll('#cabTabs [data-a]').forEach(b => b.onclick = () => openCabling(b.dataset.a));
-  sh.querySelectorAll('[data-seg="loc"] button').forEach(b => b.onclick = () => { K.loc = b.dataset.v; markDirty(); openCabling(a.id); });
+  sh.querySelectorAll('[data-seg="box"] button').forEach(b => b.onclick = () => { K.box = b.dataset.v; markDirty(); openCabling(a.id); });
+  sh.querySelectorAll('[data-seg="uniform"] button').forEach(b => b.onclick = () => { K.uniform = b.dataset.v === 'on'; markDirty(); openCabling(a.id); });
   sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const k = i.dataset.num, v = i.value.trim().replace(',', '.'), x = +v;
     if (k === 'acAmb'){ C.acAmb = v === '' || isNaN(x) ? null : x; }
     else if (!isNaN(x) && v !== ''){ if (k === 'vdDC' || k === 'vdAC') C[k] = Math.max(0.1, x); else K[k] = Math.max(0, x); }
     markDirty(); openCabling(a.id); });
-  $('#cabPlace').onclick = () => { closeSheet(); viewCab = true; mode = 'place'; placeFor = a.id; $('#fabs').style.display = 'none'; toast(K.loc === 'remote' ? 'Tap where the DC cables leave the roof' : 'Tap where the inverters will be mounted'); renderAll(); };
+  $('#cabPlace').onclick = () => { closeSheet(); viewCab = true; mode = 'place'; placeFor = a.id; $('#fabs').style.display = 'none'; toast('Tap where the DC box will be'); renderAll(); };
   renderSteps(); renderAll();
 }
 let placeFor = null;
