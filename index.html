@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.1 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.1.1 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -1802,7 +1802,7 @@ function invById(id){ return allInverters().find(p => p.id === id) || null; }
 const arr = (v, n) => Array.isArray(v) ? v : Array(n).fill(v);
 const STR_COLORS = ['#FF6B3D', '#2EE6A8', '#FFD23F', '#C77DFF', '#3DA5FF', '#FF5DA2', '#9BE15D', '#FF9F1C', '#00C2D1', '#F15BB5', '#B8F2E6', '#E4C1F9', '#F7B267', '#7BDFF2', '#E76F51', '#90BE6D'];
 function siteTemps(){ project.temps = project.temps || { tMin: 0, tMax: 40 }; return project.temps; }
-function defaultElec(a){ return { invId: null, nInv: 'auto', ratio: 1.2, dT: a.settings.mount === 'tilted' ? 25 : 30, nPer: 'auto' }; }
+function defaultElec(a){ return { invId: null, nInv: 'auto', maxRatio: 1.3, dT: a.settings.mount === 'tilted' ? 25 : 30, nPer: 'auto' }; }
 
 // Module values at the design temperatures. βVmp ≈ γPmax − αIsc (Vmp coefficient is rarely on datasheets)
 function moduleAtTemps(p, tMin, tCellMax){
@@ -1915,19 +1915,29 @@ function stringJumpers(a, mods){
   for (let k = 1; k < mods.length; k++){ const p = ctr(mods[k - 1]), q = ctr(mods[k]), d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d > reach) j.push(+(d - (st.along || 1.1) * 0.5).toFixed(2)); }
   return j;
 }
-function designStrings(a){
-  const e = a.elec, inv = invById(e.invId), p = panelById(a.settings.panelId), T0 = siteTemps();
+// Minimum inverter count: every module strung, max PV power per inverter and DC/AC ≤ limit (never undersized)
+function minInverters(a){
+  const e = a.elec, inv = invById(e.invId); if (!inv || !a.modules?.length) return 1;
+  const p = panelById(a.settings.panelId), kwp = a.modules.length * p.pmax / 1000, lim = Number(e.maxRatio) || 1.3;
+  let n = Math.max(1, Math.ceil(kwp / (inv.pac * lim) - 1e-9), inv.pdcMax ? Math.ceil(kwp / inv.pdcMax - 1e-9) : 1);
+  let best = null;
+  for (let k = n; k <= n + 12; k++){ const d = designStrings(a, k); if (!d) return k; if (!best || d.unstrung < best.u) best = { k, u: d.unstrung }; if (d.unstrung === 0) return k; }
+  return best ? best.k : n;
+}
+function designStrings(a, forceN){
+  const e = a.elec, inv = invById(e?.invId), p = panelById(a.settings.panelId), T0 = siteTemps();
   if (!inv || !a.modules?.length) return null;
+  if (forceN == null && e.nInv === 'auto') return designStrings(a, minInverters(a));
   const tCell = T0.tMax + (Number(e.dT) || 0), T = moduleAtTemps(p, T0.tMin, tCell), lim = stringLimits(p, inv, T);
   const M = a.modules.length, kwp = M * p.pmax / 1000;
-  const nInv = e.nInv === 'auto' ? autoInvCount(kwp, inv, Number(e.ratio) || 1.2) : Math.max(1, Math.round(+e.nInv));
+  const nInv = forceN != null ? forceN : Math.max(1, Math.round(+e.nInv));
   const slots = arr(inv.strings, inv.mppt), iscL = arr(inv.isc, inv.mppt);
   const perMppt = slots.map((sl, j) => Math.max(0, Math.min(sl, Math.floor(iscL[j] / T.iscHot + 1e-9))));
   const cap = nInv * perMppt.reduce((x, y) => x + y, 0);
   const nList = [];
   if (e.nPer !== 'auto' && +e.nPer > 0) nList.push(Math.round(+e.nPer));
   else for (let n = lim.nMax; n >= Math.max(1, lim.nMin); n--) nList.push(n);
-  const base = { inv, p, T, lim, nInv, kwp, tCell, perMppt, cap, M };
+  const base = { inv, p, T, lim, nInv, kwp, tCell, perMppt, cap, M, maxRatio: e.maxRatio };
   if (!nList.length || lim.nMin > lim.nMax) return { ...base, strings: [], n: 0, unstrung: M, load: [], groups: [] };
   // MPPT list (alternating inverters) shared out between groups in proportion to their modules
   const all = []; perMppt.forEach((cp, j) => { for (let i = 0; i < nInv; i++) if (cp > 0) all.push({ inv: i, mppt: j, cap: cp }); });
@@ -1994,7 +2004,8 @@ function elecChecks(d){
   const kwOf = i => d.strings.filter(s => i == null || s.inv === i).reduce((x, s) => x + s.n, 0) * p.pmax / 1000;
   const kwpUsed = kwOf(null), ratio = kwpUsed / (d.nInv * inv.pac);
   const perInv = Array.from({ length: d.nInv }, (_, i) => kwOf(i)), hi = Math.max(...perInv), lo = Math.min(...perInv);
-  ok(ratio > 1.5 || ratio < 0.8 ? 'w' : 'ok', `DC/AC ratio ${fmt(ratio, 2)} (${fmt(kwpUsed, 2)} kWp / ${fmt(d.nInv * inv.pac, 0)} kW)` + (d.nInv > 1 ? ` · per inverter ${fmt(lo / inv.pac, 2)}–${fmt(hi / inv.pac, 2)}` : ''));
+  const maxR = Number(d.maxRatio) || 1.3;
+  ok(hi / inv.pac > maxR + 1e-9 ? 'x' : 'ok', `DC/AC ratio ${fmt(ratio, 2)} (${fmt(kwpUsed, 2)} kWp / ${fmt(d.nInv * inv.pac, 0)} kW)` + (d.nInv > 1 ? ` · per inverter ${fmt(lo / inv.pac, 2)}–${fmt(hi / inv.pac, 2)}` : '') + (hi / inv.pac > maxR + 1e-9 ? ` — <b>inverter undersized</b> (max ${maxR})` : ratio < 1 ? ' — oversized inverter (OK)' : ''));
   if (!lo) ok('w', 'An inverter has no strings — reduce the inverter count');
   if (inv.pdcMax) ok(hi <= inv.pdcMax + 1e-9 ? 'ok' : 'x', `Max PV power on one inverter ${fmt(hi, 2)} kWp ≤ ${inv.pdcMax} kWp`);
   const jm = d.strings.reduce((x, s) => x + (s.jumpers?.length || 0), 0);
@@ -2025,11 +2036,7 @@ function openElec(id){
   if (!a || !a.modules?.length) return toast('Distribute panels on a roof area first');
   selectedAreaId = a.id; selectedObsId = null;
   a.elec = Object.assign(defaultElec(a), a.elec || {});
-  if (!a.elec.invId){
-    const kwp = a.stats.kwp, list = allInverters();
-    const tg = a.elec.ratio || 1.2, cost = x => { const n = autoInvCount(kwp, x, tg), r = kwp / (n * x.pac); return n * 10 + Math.abs(r - tg) * 20 + (r < 0.9 ? 100 : 0); };
-    a.elec.invId = list.reduce((b, x) => cost(x) < cost(b) ? x : b, list[0]).id;
-  }
+  if (a.elec.maxRatio == null) a.elec.maxRatio = 1.3;
   const T0 = siteTemps(), e = a.elec, d = designStrings(a);
   if (d && (!a.strings || a.strings.n !== d.n || a.strings.list.length !== d.strings.length || a.strings.list.some(s => s.n == null))) runStrings(a);
   const sh = $('#sheet'), top = sh.scrollTop;
@@ -2062,15 +2069,15 @@ function openElec(id){
     </div>
     <div class="grid2" style="margin-top:10px">
       <div><div class="inpLbl">Cell above ambient</div>${num('dT', e.dT, '°C')}</div>
-      <div><div class="inpLbl">Target DC/AC ratio</div>${num('ratio', e.ratio, '×')}</div>
+      <div><div class="inpLbl">Max DC/AC (undersizing limit)</div>${num('maxRatio', e.maxRatio, '×')}</div>
     </div>
     <div class="note">Cold Voc uses the record low; hot Vmp uses design high + cell rise (≈25 °C open racks, 30–35 °C flush roofs). Vmp coefficient taken as γPmax − αIsc.</div>
-    <h4>② Inverter</h4>
+    <h4>② Inverter ${e.invId ? '' : '<span style="color:var(--sun);text-transform:none;letter-spacing:0">— choose one</span>'}</h4>
     <div class="mods">${invs}</div>
     <div style="display:flex;gap:8px;margin-top:10px"><button class="sbtn" id="importInv">⤓ Import inverter database (.json / .csv)</button></div>
     <div class="note">CSV columns: manufacturer, model, pac (kW), pdcMax (kWp), vmax, vmpMin, vmpMax, vstart, mppt, strings, imax, isc — per-MPPT values as "26+13".</div>
     <div class="grid2" style="margin-top:12px">
-      <div><div class="inpLbl">Inverters (empty = auto)</div>${num('nInv', e.nInv === 'auto' ? '' : e.nInv, 'pcs', d ? 'auto ' + d.nInv : 'auto')}</div>
+      <div><div class="inpLbl">Inverters (empty = minimum needed)</div>${num('nInv', e.nInv === 'auto' ? '' : e.nInv, 'pcs', d ? 'min ' + d.nInv : '—')}</div>
       <div><div class="inpLbl">Modules per string (empty = auto)</div>${num('nPer', e.nPer === 'auto' ? '' : e.nPer, 'pcs', d && d.n ? 'auto ' + d.n : 'auto')}</div>
     </div>
     ${d ? `
@@ -2092,6 +2099,7 @@ function openElec(id){
   $('#closeSheet').onclick = () => closeSheet(); $('#sheetHandle').onclick = () => closeSheet();
   sh.querySelectorAll('#elecTabs [data-a]').forEach(b => b.onclick = () => { sh.scrollTop = 0; openElec(b.dataset.a); });
   sh.querySelectorAll('[data-iid]').forEach(m => m.onclick = () => { e.invId = m.dataset.iid; e.nInv = 'auto'; e.nPer = 'auto'; redo(); });
+  if (!e.invId) toast('Choose the inverter model for this roof area');
   sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => {
     const k = i.dataset.num, v = i.value.trim().replace(',', '.'), x = +v;
     if (k === 'tMin' || k === 'tMax'){ if (v !== '' && !isNaN(x)){ T0[k] = x; project.areas.forEach(o => { if (o.elec && o.strings) runStrings(o); }); } }
