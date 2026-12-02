@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.7 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.8 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -680,7 +680,8 @@ function computeLayout(ring, panel, s, opts = {}){
   const gx = Math.max(0, Number(s.gap) || 0);
   const customGap = ((s.mount === 'tilted' || ew || kit) && s.rowGap !== '' && s.rowGap != null) ? Math.max(0, Number(s.rowGap)) : null;
   // Structured (table / walkway / East–West) layout?
-  const K = Math.max(1, Math.min(4, Math.round(+s.tableRows || 1))), TL = Math.max(0, Math.round(+s.tableLen || 0));
+  const trueFlush = s.mount === 'flush' && !kit;
+  const K = trueFlush ? 1 : Math.max(1, Math.min(4, Math.round(+s.tableRows || 1))), TL = trueFlush ? 0 : Math.max(0, Math.round(+s.tableLen || 0));
   const walkRows = Math.max(0, Math.round(+s.walkRows || 0)), walkCols = Math.max(0, Math.round(+s.walkCols || 0)), walkW = Math.max(0, +(s.walkW ?? 0.6));
   const structured = ew || K > 1 || TL > 0 || walkRows > 0 || walkCols > 0;
   const primaries = s.orientation === 'auto' ? ['portrait', 'landscape'] : [s.orientation === 'landscape' ? 'landscape' : 'portrait'];
@@ -1379,7 +1380,8 @@ function renderSheet(keepScroll){
     <div class="note">Parapets are part of the roof. How much their shadow pushes the panels back is decided by the shading rule in step 4.</div>`;
   }
   if (step === 'mount'){
-    const TL = +s.tableLen || 0, K = +s.tableRows || 1, structured = s.mount === 'ew' || K > 1 || TL > 0 || +s.walkRows > 0 || +s.walkCols > 0;
+    const trueFlush = s.mount === 'flush' && !(s.flushTilt !== '' && s.flushTilt != null && +s.flushTilt !== (+s.pitch || 0));
+    const TL = trueFlush ? 0 : (+s.tableLen || 0), K = trueFlush ? 1 : (+s.tableRows || 1), structured = s.mount === 'ew' || K > 1 || TL > 0 || +s.walkRows > 0 || +s.walkCols > 0;
     const fmtName = `${K}${s.orientation === 'landscape' ? 'L' : s.orientation === 'auto' ? 'P/L' : 'P'}${TL ? ' × ' + TL : ''}`;
     body = `
     <h4>Mounting system</h4>
@@ -1396,7 +1398,11 @@ function renderSheet(keepScroll){
         <div><div class="inpLbl">Row gap (empty = auto)</div>${num('rowGap', s.rowGap, 'm', 'auto')}</div>
       </div>
       <div class="note">${+s.pitch > 0 ? `Roof ${s.pitch}° facing ${compass((+s.slopeAz || 0) * D2R)}.` : 'Flat roof.'} ${s.flushTilt !== '' && s.flushTilt != null && +s.flushTilt !== (+s.pitch || 0) ? `Modules at <b style="color:var(--txt)">${s.flushTilt}°</b> (${+s.flushTilt > (+s.pitch || 0) ? 'tilt-up' : 'tilt-down'} kit, ${fmt(Math.abs(+s.flushTilt - (+s.pitch || 0)), 0)}° from the roof): rows keep a gap so they don't shade each other during the step-4 window.` : 'Modules lie in the roof plane — no row gap.'}</div>`}
-    <h4>Table format</h4>
+    ${trueFlush ? `
+    <h4>Layout</h4>
+    <span class="lbl2">Module orientation</span>
+    ${seg('orientation', [['portrait', 'Portrait'], ['landscape', 'Landscape'], ['auto', 'Best of both']], s.orientation)}
+    <div class="note">True flush: modules fill the available roof space directly — no tables or stacking. Use walkways below only if you need access paths.</div>` : `    <h4>Table format</h4>
     <span class="lbl2">Module orientation</span>
     ${seg('orientation', [['portrait', 'Portrait'], ['landscape', 'Landscape'], ['auto', 'Best of both']], s.orientation)}
     <span class="lbl2">Modules stacked up the slope (table height)</span>
@@ -1406,10 +1412,11 @@ function renderSheet(keepScroll){
       <div><div class="inpLbl">Gap between tables</div>${num('tableGap', s.tableGap ?? 0.3, 'm')}</div>
     </div>
     ${TL ? `<span class="lbl2">Shorter tables at row ends / near obstacles</span>${seg('partial', [['on', 'Allow'], ['off', 'Full tables only']], s.partial === false ? 'off' : 'on')}` : ''}
+`}
     <h4>Walkways</h4>
     <div class="grid2">
       <div><div class="inpLbl">Every N rows (0 = none)</div>${num('walkRows', s.walkRows || '', 'rows', '0')}</div>
-      <div><div class="inpLbl">Every N ${TL ? 'tables' : 'modules'} (0 = none)</div>${num('walkCols', s.walkCols || '', 'pcs', '0')}</div>
+      <div><div class="inpLbl">Every N ${TL ? 'tables' : 'modules'} along the row (0 = none)</div>${num('walkCols', s.walkCols || '', 'pcs', '0')}</div>
     </div>
     <div class="grid2" style="margin-top:10px"><div><div class="inpLbl">Walkway width</div>${num('walkW', s.walkW ?? 0.6, 'm')}</div><div><div class="inpLbl">Gap between modules</div>${num('gap', s.gap, 'm')}</div></div>
     <div class="note">Walkways are aligned across the whole roof (maintenance and cleaning access). Obstacle access paths: use each obstacle's clearance (step 3).</div>
