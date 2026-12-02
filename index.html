@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.0.6 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.0.7 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -2335,12 +2335,12 @@ function layoutOpts(a){
   if (rule.mode === 'annual' || rule.mode === 'both'){ const g = shadeGridFor(a), thr = (Number(rule.maxLoss) || 5) / 100; o.shadeOk = (x, y) => lossAt(g, x, y) <= thr + 1e-9; }
   return o;
 }
-let showShadeMap = false, showDayMap = false;
+let showShadeMap = false, showDayMap = false, sunMapYear = false;
 function renderShadeMap(){
   if (!mapReady) return;
   const f = [];
-  const dayMode = mode === 'sun' && showDayMap && sunSt.date;
-  if ((showShadeMap || dayMode) && project) project.areas.forEach(a => {
+  const dayMode = mode === 'sun' && showDayMap && sunSt.date && !sunMapYear, yearInSun = mode === 'sun' && showDayMap && sunMapYear;
+  if ((showShadeMap || dayMode || yearInSun) && project) project.areas.forEach(a => {
     const g = dayMode ? dayGridFor(a, sunSt.date) : shadeGridFor(a), P = g.P;
     for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++){
       const k = j * g.nx + i; if (!g.inside[k] || g.loss[k] < 0.005) continue;
@@ -2622,7 +2622,7 @@ function exitSun(silent){
   $('#sunBar').style.display = 'none';
   if (was) $('#fabs').style.display = 'flex';
   if (sunSt.marker){ sunSt.marker.remove(); sunSt.marker = null; }
-  if (was && showDayMap){ showDayMap = false; $('#dayMapBtn').textContent = '🗺 Day map'; }
+  if (was && showDayMap){ showDayMap = false; sunMapYear = false; $('#dayMapBtn').textContent = '🗺 Day map'; }
   if (was && !silent) renderAll(); else if (mapReady){ renderSun(); renderShadeMap(); }
 }
 function syncSunBar(){
@@ -2656,7 +2656,7 @@ function renderSun(){
   const cnt = [1 / 6, 1 / 3, 1 / 2, 2 / 3, 1].map((lv, k, arr) => Object.values(sc.fracs).filter(f => f > (k ? arr[k - 1] : 0) + 1e-6 && f <= lv + 1e-6).length);
   const legend = `<span style="white-space:nowrap">${[['#FFE066', '1/6'], ['#FFB020', '1/3'], ['#FF7A2E', '1/2'], ['#F0453A', '2/3'], ['#A0102A', 'all']].map(([c, l], k) => `<span style="color:${c}">■</span> ${l} ${cnt[k] ? '(' + cnt[k] + ')' : ''}`).join(' ')}</span>`;
   const shadeTxt = sc.total ? `<b>${sc.shaded.length}</b> of ${sc.total} modules shaded · ≈ <b>${fmt(sc.powerLost * 100, 1)} %</b> of beam power lost now<br>${legend} <span style="color:var(--muted)">of a module's power lost</span>` : 'No modules laid out yet';
-  const dayNote = showDayMap ? `<br><span style="color:var(--muted)">Day map: % of ${esc(sunSt.date)}'s sunlight lost per spot — ${[['rgba(255,230,120,.9)', '1–3'], ['#FFB020', '5'], ['#FF6B3D', '10'], ['#E0457B', '20'], ['#5A2A86', '30+']].map(([c, l]) => `<span style="color:${c}">■</span> ${l}`).join(' ')} %</span>` : '';
+  const dayNote = showDayMap ? `<br><span style="color:var(--muted)">${sunMapYear ? 'Year map: % of the yearly sunlight lost per spot' : `Day map: % of ${esc(sunSt.date)}'s sunlight lost per spot`} — ${[['rgba(255,230,120,.9)', '1–3'], ['#FFB020', '5'], ['#FF6B3D', '10'], ['#E0457B', '20'], ['#5A2A86', '30+']].map(([c, l]) => `<span style="color:${c}">■</span> ${l}`).join(' ')} %</span>` : '';
   $('#sunInfo').innerHTML = `☀ Az <b>${Math.round(sun.az / D2R)}° ${compass(sun.az)}</b> · El <b>${elD.toFixed(1)}°</b> · beam ≈ <b>${Math.round(ghiBeam)} W/m²</b> (clear sky) · ${times} · UTC${tz >= 0 ? '+' : ''}${tz}<br>${shadeTxt} · ${(project.obstacles || []).filter(o => +o.height > 0).length} obstacle(s) · ${project.areas.reduce((s, a) => s + (a.settings.parapets || []).filter(h => +h > 0).length, 0)} parapet edge(s)${dayNote}`;
   if ($('#sheet').classList.contains('open') && $('#sunCv')) drawSunChartIn();
 }
@@ -2677,7 +2677,11 @@ $('#sunTime').oninput = e => { sunStop(); sunSt.min = +e.target.value; $('#sunCl
 $('#sunDate').onchange = e => { if (!e.target.value) return; sunSt.date = e.target.value; syncSunBar(); renderSun(); renderShadeMap(); };
 document.querySelectorAll('.sunPre').forEach(b => b.onclick = () => { sunSt.date = (sunSt.date || todayStr()).slice(0, 4) + '-' + b.dataset.md; $('#sunDate').value = sunSt.date; syncSunBar(); renderSun(); renderShadeMap(); });
 $('#sunChartBtn').onclick = () => openSunChart();
-$('#dayMapBtn').onclick = () => { showDayMap = !showDayMap; $('#dayMapBtn').textContent = showDayMap ? '🙈 Hide day map' : '🗺 Day map'; renderShadeMap(); renderSun(); };
+// cycles: off → day map → year map → off
+$('#dayMapBtn').onclick = () => {
+  if (!showDayMap){ showDayMap = true; sunMapYear = false; } else if (!sunMapYear) sunMapYear = true; else { showDayMap = false; sunMapYear = false; }
+  $('#dayMapBtn').textContent = !showDayMap ? '🗺 Day map' : sunMapYear ? '🗺 Year map ▸ off' : '🗺 Day ▸ year';
+  renderShadeMap(); renderSun(); };
 
 function sunChartOpts(){
   const O = sunSite();
