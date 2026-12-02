@@ -256,7 +256,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v0.8 · Guided design · shade map · tables & East–West · bypass-diode shading check</div>
+  <div class="ver">v0.9 · Guided design · shading · tables & East–West · strings · DC/AC cabling</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -938,7 +938,7 @@ function buildMap(){
   });
   map.on('load', () => {
     const empty = { type: 'FeatureCollection', features: [] };
-    ['areas', 'modules', 'draft', 'obstacles', 'obsShade', 'parapets', 'sunShade', 'sunMods', 'sunRay', 'shadeMap'].forEach(s => map.addSource(s, { type: 'geojson', data: empty }));
+    ['areas', 'modules', 'draft', 'obstacles', 'obsShade', 'parapets', 'sunShade', 'sunMods', 'sunRay', 'shadeMap', 'cables'].forEach(s => map.addSource(s, { type: 'geojson', data: empty }));
     map.addLayer({ id: 'areas-fill', type: 'fill', source: 'areas', paint: { 'fill-color': ['case', ['get', 'sel'], 'rgba(255,176,32,0.20)', 'rgba(46,230,168,0.14)'] } });
     map.addLayer({ id: 'shade-map', type: 'fill', source: 'shadeMap', paint: { 'fill-color': ['interpolate', ['linear'], ['get', 'l'], 0.5, 'rgba(255,230,120,0.25)', 3, 'rgba(255,176,32,0.55)', 5, 'rgba(255,107,61,0.65)', 10, 'rgba(224,69,123,0.72)', 30, 'rgba(70,20,110,0.85)'] } });
     map.addLayer({ id: 'modules-fill', type: 'fill', source: 'modules', paint: { 'fill-color': ['coalesce', ['get', 'c'], ['case', ['==', ['get', 'o'], 'L'], '#2B5BD7', '#1C3FAA']], 'fill-opacity': 0.93 } });
@@ -954,6 +954,7 @@ function buildMap(){
     map.addLayer({ id: 'draft-line', type: 'line', source: 'draft', filter: ['==', '$type', 'LineString'], paint: { 'line-color': '#FFB020', 'line-width': 3, 'line-dasharray': [2, 1] } });
     map.addLayer({ id: 'draft-pts', type: 'circle', source: 'draft', filter: ['==', '$type', 'Point'],
       paint: { 'circle-radius': ['case', ['get', 'first'], 10, 7], 'circle-color': ['case', ['get', 'first'], '#FFB020', '#ffffff'], 'circle-stroke-color': '#FF6B3D', 'circle-stroke-width': 2.5 } });
+    map.addLayer({ id: 'cables', type: 'line', source: 'cables', layout: { 'line-join': 'round' }, paint: { 'line-color': ['get', 'c'], 'line-width': 2.2, 'line-dasharray': ['case', ['==', ['get', 'k'], 1], ['literal', [2, 1]], ['literal', [1, 0]]] } });
     map.addLayer({ id: 'sun-ray', type: 'line', source: 'sunRay', paint: { 'line-color': '#FFD66B', 'line-width': 2.5, 'line-dasharray': [2, 1.5] } });
     mapReady = true;
     renderAll();
@@ -1033,7 +1034,7 @@ $('#btnGps').onclick = () => {
 const STEPS = [
   { n: 1, k: 'site', t: 'Site' }, { n: 2, k: 'roof', t: 'Roof' }, { n: 3, k: 'obst', t: 'Obstacles' }, { n: 4, k: 'shade', t: 'Shading' },
   { n: 5, k: 'mount', t: 'Mounting' }, { n: 6, k: 'module', t: 'Module' }, { n: 7, k: 'layout', t: 'Layout' }, { n: 8, k: 'check', t: 'Check' },
-  { n: 9, k: 'elec', t: 'Strings' }, { n: 10, k: 'results', t: 'Results', locked: true }
+  { n: 9, k: 'elec', t: 'Strings' }, { n: 10, k: 'cable', t: 'Cabling' }, { n: 11, k: 'results', t: 'Results', locked: true }
 ];
 let curStep = 'site', viewCheck = false;
 const lat0 = a => centroid(a.ring)[1];
@@ -1050,6 +1051,7 @@ function stepDone(k){
     case 'layout': return p.areas.some(a => a.modules?.length);
     case 'check': return !!p.check && p.areas.every(a => !a.modules?.length || p.check.areas?.[a.id]?.sig === sigOf(a));
     case 'elec': return p.areas.some(a => a.strings?.list?.length);
+    case 'cable': return !!v.cable || p.areas.some(a => a.cab && !a.cab.auto && a.strings);
   }
   return false;
 }
@@ -1060,13 +1062,13 @@ function navFooter(n){
 function wireNav(sh){ sh.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { if (b.dataset.from){ project.visited = project.visited || {}; project.visited[b.dataset.from] = true; markDirty(); } openStep(+b.dataset.go); }); }
 function openStep(n){
   const st = STEPS[n - 1]; if (!st) return;
-  if (st.locked) return toast('Results (yield, financials, report) — coming after cabling');
+  if (st.locked) return toast('Results (yield, financials, report) — coming next');
   if (mode === 'sun') exitSun(true);
   if (mode === 'edit' || mode === 'mods') exitEdit(true);
   if (mode === 'draw') exitDraw(true);
-  viewCheck = st.k === 'check';
+  viewCheck = st.k === 'check'; viewCab = st.k === 'cable';
   curStep = st.k;
-  const needArea = ['roof', 'mount', 'module', 'layout', 'check', 'elec'].includes(st.k);
+  const needArea = ['roof', 'mount', 'module', 'layout', 'check', 'elec', 'cable'].includes(st.k);
   if (st.k !== 'site' && !project.location && map.getZoom() < 15){ toast('Step 1 first: find the site'); return openStep(1); }
   if (needArea && !project.areas.length){ toast('Draw the roof outline first'); curStep = 'roof'; return startDraw('roof'); }
   if (st.k === 'site') return openSite();
@@ -1074,6 +1076,7 @@ function openStep(n){
   if (st.k === 'shade') return openShade();
   if (st.k === 'check') return openCheck();
   if (st.k === 'elec') return openElec();
+  if (st.k === 'cable') return openCabling();
   if (!areaById(selectedAreaId)) selectedAreaId = project.areas[project.areas.length - 1].id;
   selectedObsId = null; renderSheet(); $('#sheet').classList.add('open'); renderAll();
 }
@@ -1211,7 +1214,7 @@ function renderAll(){
   else if (mode !== 'draw' && mode !== 'mods') renderEdgeLabels(sel ? sel.ring : [], true, !!sel);
   else if (mode === 'mods') renderEdgeLabels([], true, false);
   $('#obsLbl').style.display = project.areas.length && !(project.obstacles || []).length ? '' : 'none';
-  renderStringLabels(); renderShadeMap();
+  renderStringLabels(); renderShadeMap(); renderCables();
 }
 function renderDraft(){
   if (!mapReady) return;
@@ -1275,6 +1278,7 @@ function updateDrawBar(){
 function onMapClick(e){
   if (mode === 'sun' || mode === 'edit') return;
   if (mode === 'mods') return meClick(e);
+  if (mode === 'place'){ const a = areaById(placeFor); mode = 'idle'; $('#fabs').style.display = 'flex'; if (a){ cabArea(a); a.cab.pos = [e.lngLat.lng, e.lngLat.lat]; a.cab.auto = false; markDirty(); openCabling(a.id); } return; }
   if (mode === 'draw'){
     if (draft.length >= 3){
       const p0 = map.project(draft[0]);
@@ -1320,7 +1324,7 @@ function openPanels(){
   const k = ['roof', 'mount', 'module', 'layout'].includes(curStep) ? curStep : 'layout';
   openStep(STEPS.find(x => x.k === k).n);
 }
-function closeSheet(){ $('#sheet').classList.remove('open'); viewCheck = false; if (selectedObsId){ selectedObsId = null; } if (mapReady && project) renderAll(); else renderSummary(); }
+function closeSheet(){ $('#sheet').classList.remove('open'); viewCheck = false; if (mode !== 'place') viewCab = false; if (selectedObsId){ selectedObsId = null; } if (mapReady && project) renderAll(); else renderSummary(); }
 function seg(key, opts, val){ return `<div class="seg" data-seg="${key}">${opts.map(([v, t]) => `<button data-v="${v}" class="${v === val ? 'on' : ''}">${t}</button>`).join('')}</div>`; }
 function num(key, val, unit, ph=''){ return `<div class="inp"><input inputmode="decimal" data-num="${key}" value="${val ?? ''}" placeholder="${ph}"><span>${unit}</span></div>`; }
 function renderSheet(keepScroll){
@@ -1887,7 +1891,7 @@ function openElec(id){
     <h4>④ String plan</h4>
     ${perInv || '<div class="note">No strings.</div>'}
     <div class="note">Strings follow the rows in a serpentine path; colours match the map. Labels I1.M2.1 = inverter 1, MPPT 2, string 1 (zoom in to see them).</div>` : ''}
-    <div class="next"><span style="font-size:22px">🧵</span><div><b style="color:var(--txt)">Next: DC & AC cabling</b><br>Inverter/DB placement, cable routes, sizing and voltage drop.</div></div>
+
     ${navFooter(9)}`;
   sh.classList.add('open'); renderSummary(); sh.scrollTop = top;
   wireNav(sh); curStep = 'elec'; renderSteps();
@@ -1923,6 +1927,124 @@ function normInverter(r){
   return p;
 }
 // ELEC-END ============================================================
+
+// CABLE-START =========================================================
+// DC: H1Z2Z2-K (EN 50618) single-core Cu, ampacity single cable in free air at 60 °C ambient.
+// AC: Cu XLPE multicore, IEC 60364-5-52 three loaded conductors (method C, 30 °C) with ambient correction.
+// Values are design references — verify against the cable manufacturer's tables.
+const DC_IZ = { 4: 55, 6: 70, 10: 98, 16: 132 };
+const AC_IZ = { 2.5: 32, 4: 42, 6: 54, 10: 75, 16: 100, 25: 127, 35: 158, 50: 192, 70: 246, 95: 298, 120: 346, 150: 399, 185: 456, 240: 538 };
+const AC_KT = [[30, 1], [35, 0.96], [40, 0.91], [45, 0.87], [50, 0.82], [55, 0.76], [60, 0.71]];
+const BREAKERS = [16, 20, 25, 32, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630];
+const RHO_DC = 0.0175 * (1 + 0.00393 * 50), RHO_AC = 0.0175 * (1 + 0.00393 * 50);   // Cu at ≈ 70 °C operating
+const ktAC = t => { if (t <= 30) return 1; for (let i = 1; i < AC_KT.length; i++) if (t <= AC_KT[i][0]){ const [t0, k0] = AC_KT[i - 1], [t1, k1] = AC_KT[i]; return k0 + (k1 - k0) * (t - t0) / (t1 - t0); } return 0.71; };
+function cabProject(){ project.cab = Object.assign({ vdDC: 1, vdAC: 1.5, acAmb: null }, project.cab || {}); return project.cab; }
+function cabArea(a){
+  a.cab = Object.assign({ loc: 'roof', pos: null, extraDC: 0, acLen: 15, slack: 2 }, a.cab || {});
+  if (!a.cab.pos){ const r = a.ring, m = [(r[0][0] + r[1][0]) / 2, (r[0][1] + r[1][1]) / 2]; a.cab.pos = m; a.cab.auto = true; }
+  return a.cab;
+}
+function calcCabling(a){
+  if (!a.strings?.list?.length || !a.elec) return null;
+  const C = cabProject(), K = cabArea(a), inv = invById(a.elec.invId), p = panelById(a.settings.panelId);
+  if (!inv) return null;
+  const P = makeProj(centroid(a.ring)), ang = a.stats.ang ?? (90 - a.stats.rowBearing) * D2R, ca = Math.cos(ang), sa = Math.sin(ang);
+  const toR = ([x, y]) => [x * ca + y * sa, -x * sa + y * ca], fromR = ([x, y]) => P.inv([x * ca - y * sa, x * sa + y * ca]);
+  const T = toR(P.fwd(K.pos));
+  const ctr = m => toR(P.fwd(centroid(m)));
+  const route = Q => ({ len: Math.abs(Q[0] - T[0]) + Math.abs(Q[1] - T[1]), path: [fromR(Q), fromR([T[0], Q[1]]), fromR(T)] });
+  const extra = K.loc === 'remote' ? Math.max(0, +K.extraDC || 0) : 0, slack = Math.max(0, +K.slack || 0);
+  const strings = a.strings.list.map(s => {
+    const ms = s.mods.map(i => a.modules[i]).filter(Boolean); if (!ms.length) return null;
+    const A = route(ctr(ms[0])), B = route(ctr(ms[ms.length - 1]));
+    const lp = A.len + extra + slack / 2, ln = B.len + extra + slack / 2, L = lp + ln;
+    const V = ms.length * p.vmp, I = p.imp, Ireq = 1.25 * p.isc;
+    let S = null, vd = 0;
+    for (const sec of [4, 6, 10, 16]){ vd = L * I * RHO_DC / sec / V * 100; if (DC_IZ[sec] >= Ireq && vd <= C.vdDC + 1e-9){ S = sec; break; } }
+    const fail = !S; if (fail){ S = 16; vd = L * I * RHO_DC / 16 / V * 100; }
+    return { label: s.label, color: s.color, inv: s.inv, mppt: s.mppt, n: ms.length, lp, ln, L, S, vd, fail, paths: [A.path, B.path] };
+  }).filter(Boolean);
+  // AC: one feeder per inverter to the PV AC board
+  const amb = C.acAmb != null && C.acAmb !== '' ? +C.acAmb : siteTemps().tMax, kt = ktAC(amb);
+  const Iac = inv.smax * 1000 / (Math.sqrt(3) * 400), In = BREAKERS.find(b => b >= 1.25 * Iac - 1e-9) || BREAKERS[BREAKERS.length - 1];
+  const Lac = Math.max(1, +K.acLen || 1);
+  let Sac = null, vdac = 0;
+  for (const sec of Object.keys(AC_IZ).map(Number)){ vdac = Math.sqrt(3) * Iac * Lac * RHO_AC / sec / 400 * 100; if (AC_IZ[sec] * kt >= In && vdac <= C.vdAC + 1e-9){ Sac = sec; break; } }
+  const acFail = !Sac; if (acFail){ Sac = 240; vdac = Math.sqrt(3) * Iac * Lac * RHO_AC / 240 / 400 * 100; }
+  const nInv = a.strings.nInv || 1;
+  // DC fuses: needed when 3+ strings are paralleled on one MPPT (IEC 62548)
+  const perMppt = {}; strings.forEach(s => { const k = s.inv + '-' + s.mppt; perMppt[k] = (perMppt[k] || 0) + 1; });
+  const fuses = Object.values(perMppt).some(k => k >= 3);
+  // BOM
+  const dcBySec = {}; strings.forEach(s => dcBySec[s.S] = (dcBySec[s.S] || 0) + s.L);
+  return { inv, p, strings, amb, kt, Iac, In, Lac, Sac, vdac, acFail, nInv, fuses, dcBySec, acTotal: Lac * nInv, T: fromR(T) };
+}
+let viewCab = false;
+function renderCables(){
+  if (!mapReady) return;
+  const f = [];
+  if (viewCab && project) project.areas.forEach(a => { const c = calcCabling(a); if (!c) return; c.strings.forEach(s => s.paths.forEach((pth, k) => f.push({ type: 'Feature', properties: { c: s.color, k }, geometry: { type: 'LineString', coordinates: pth } }))); });
+  map.getSource('cables').setData({ type: 'FeatureCollection', features: f });
+  invMarkers.forEach(m => m.remove()); invMarkers = [];
+  if (project) project.areas.forEach(a => { if (!a.cab?.pos || !a.strings) return; if (!viewCab && a.cab.auto) return;
+    const el = document.createElement('div'); el.className = 'edgeLbl'; el.style.cssText = 'background:#FFB020;color:#1B0E00;border-color:#fff;font-size:12px';
+    el.textContent = a.cab.loc === 'remote' ? '⬇ riser' : `▣ INV×${a.strings.nInv || 1}`;
+    invMarkers.push(new maplibregl.Marker({ element: el }).setLngLat(a.cab.pos).addTo(map)); });
+}
+let invMarkers = [];
+function openCabling(id){
+  const a = areaById(id || selectedAreaId) || project.areas.find(x => x.strings?.list?.length);
+  if (!a || !a.strings?.list?.length) { toast('Design the strings first (step 9)'); return openStep(9); }
+  selectedAreaId = a.id; viewCab = true; curStep = 'cable';
+  const C = cabProject(), K = cabArea(a), r = calcCabling(a);
+  const others = project.areas.filter(x => x.strings?.list?.length).length > 1 ? `<div class="seg" style="margin:10px 0 0" id="cabTabs">${project.areas.filter(x => x.strings?.list?.length).map(x => `<button data-a="${x.id}" class="${x.id === a.id ? 'on' : ''}">${esc(x.name)}</button>`).join('')}</div>` : '';
+  const dcRows = r.strings.map(s => `<div class="edgeRow" style="grid-template-columns:70px 1fr 64px"><div class="e" style="color:${s.color}">${s.label}</div><div>${fmt(s.L, 0)} m (+${fmt(s.lp, 0)} / −${fmt(s.ln, 0)})<small>${s.n} mod · ΔV ${fmt(s.vd, 2)} %${s.fail ? ' · over limit' : ''}</small></div><div style="text-align:right;font-weight:800;color:${s.fail ? 'var(--danger)' : 'var(--txt)'}">${s.S} mm²</div></div>`).join('');
+  const bom = [...Object.entries(r.dcBySec).map(([sec, L]) => `H1Z2Z2-K 1×${sec} mm² (red + black): <b>${fmt(L * 1.05, 0)} m</b>`),
+    `Cu XLPE ${r.Sac >= 16 ? '4' : '5'}×${r.Sac} mm²${r.Sac >= 16 ? ' + PE' : ''}: <b>${fmt(r.acTotal * 1.05, 0)} m</b> (${r.nInv} × ${fmt(r.Lac, 0)} m)`,
+    `MC4 connector pairs: <b>${r.strings.length * 2}</b> (string ends) · AC breaker ${r.In} A 4P × <b>${r.nInv}</b>`,
+    r.fuses ? 'DC string fuses: <b>required</b> (3+ strings on one MPPT)' : 'DC string fuses: not required (≤ 2 strings per MPPT)'];
+  const sh = $('#sheet');
+  sh.innerHTML = `
+    <div class="handle" id="sheetHandle"></div>
+    <div class="shead"><div><div class="stepTag">Step 10 · Cabling</div><h3>🧵 DC & AC cabling</h3><p>${esc(a.name)} · ${r.strings.length} strings → ${r.nInv} × ${esc(r.inv.model)}</p></div><div class="sp"></div><button class="sbtn" id="closeSheet">✕</button></div>
+    ${others}
+    <h4>① Inverter location</h4>
+    ${seg('loc', [['roof', 'On the roof'], ['remote', 'Inverter room (remote)']], K.loc)}
+    <div class="rowBtns"><button class="sbtn" id="cabPlace">📍 ${K.loc === 'remote' ? 'Place the cable riser' : 'Place the inverters'} on the map</button></div>
+    ${K.auto ? '<div class="note" style="color:var(--sun)">Position not set yet — using edge E1. Tap the button above, then tap the map.</div>' : ''}
+    <div class="grid2" style="margin-top:10px">
+      ${K.loc === 'remote' ? `<div><div class="inpLbl">Riser → inverter (one way)</div>${num('extraDC', K.extraDC, 'm')}</div>` : ''}
+      <div><div class="inpLbl">Inverter → AC board (per inverter)</div>${num('acLen', K.acLen, 'm')}</div>
+      <div><div class="inpLbl">Slack per string (total)</div>${num('slack', K.slack, 'm')}</div>
+    </div>
+    <h4>② Limits</h4>
+    <div class="grid2">
+      <div><div class="inpLbl">Max ΔV DC</div>${num('vdDC', C.vdDC, '%')}</div>
+      <div><div class="inpLbl">Max ΔV AC</div>${num('vdAC', C.vdAC, '%')}</div>
+    </div>
+    <div class="grid2" style="margin-top:10px"><div><div class="inpLbl">AC cable ambient (empty = design high)</div>${num('acAmb', C.acAmb ?? '', '°C', String(siteTemps().tMax))}</div><div></div></div>
+    <h4>③ DC strings (home runs)</h4>
+    ${dcRows}
+    <div class="note">Route = along the rows then across to the ${K.loc === 'remote' ? 'riser' : 'inverters'} (both polarities). Section: smallest of 4/6/10/16 mm² with ampacity ≥ 1.25 × Isc and ΔV ≤ ${C.vdDC} % at Imp.</div>
+    <h4>④ AC feeders</h4>
+    <div class="edgeRow" style="grid-template-columns:1fr 70px"><div>${r.nInv} × ${esc(r.inv.model)} · I<sub>max</sub> ${fmt(r.Iac, 1)} A · breaker <b>${r.In} A</b><small>${fmt(r.Lac, 0)} m · ΔV ${fmt(r.vdac, 2)} % · ambient ${fmt(r.amb, 0)} °C (k = ${fmt(r.kt, 2)})${r.acFail ? ' · over limit even at 240 mm²' : ''}</small></div><div style="text-align:right;font-weight:800">${r.Sac} mm²</div></div>
+    <div class="note">Breaker ≥ 1.25 × inverter max output current; cable ampacity × temperature factor ≥ breaker rating, then ΔV check at 400 V, cos φ = 1. Grouping factors not applied.</div>
+    <h4>⑤ Bill of materials</h4>
+    <div class="note" style="font-size:12.5px;line-height:1.8;margin:0">${bom.join('<br>')}<br><span style="color:var(--muted)">Lengths +5 % for cutting/waste.</span></div>
+    ${navFooter(10)}`;
+  sh.scrollTop = 0; sh.classList.add('open');
+  $('#closeSheet').onclick = () => closeSheet(); $('#sheetHandle').onclick = () => closeSheet(); wireNav(sh);
+  sh.querySelectorAll('#cabTabs [data-a]').forEach(b => b.onclick = () => openCabling(b.dataset.a));
+  sh.querySelectorAll('[data-seg="loc"] button').forEach(b => b.onclick = () => { K.loc = b.dataset.v; markDirty(); openCabling(a.id); });
+  sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const k = i.dataset.num, v = i.value.trim().replace(',', '.'), x = +v;
+    if (k === 'acAmb'){ C.acAmb = v === '' || isNaN(x) ? null : x; }
+    else if (!isNaN(x) && v !== ''){ if (k === 'vdDC' || k === 'vdAC') C[k] = Math.max(0.1, x); else K[k] = Math.max(0, x); }
+    markDirty(); openCabling(a.id); });
+  $('#cabPlace').onclick = () => { closeSheet(); viewCab = true; mode = 'place'; placeFor = a.id; $('#fabs').style.display = 'none'; toast(K.loc === 'remote' ? 'Tap where the DC cables leave the roof' : 'Tap where the inverters will be mounted'); renderAll(); };
+  renderSteps(); renderAll();
+}
+let placeFor = null;
+// CABLE-END ===========================================================
 
 // SHADE-START =========================================================
 const MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -2444,6 +2566,7 @@ $('#btnBack').onclick = async () => {
   if (mode === 'draw') return exitDraw();
   if (mode === 'sun') return exitSun();
   if (mode === 'edit' || mode === 'mods') return exitEdit();
+  if (mode === 'place'){ mode = 'idle'; $('#fabs').style.display = 'flex'; return openCabling(placeFor); }
   if (dirty && (project.location || project.areas.length)){
     const r = await modal({ title: 'Leave project?', text: project.name ? 'Save changes before leaving?' : 'This project is not saved yet.', ok: project.name ? 'Save & leave' : 'Leave without saving', cancel: 'Stay' });
     if (!r) return;
