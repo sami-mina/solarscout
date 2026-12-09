@@ -203,7 +203,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
 #sunInfo{font-size:12px;line-height:1.55;margin:10px 2px 0;color:var(--muted)}
 #sunInfo b{color:var(--txt);font-weight:600}
 #sunBar .btns{display:flex;gap:8px;margin-top:10px}
-#sunBar .btns button{flex:1;height:44px;border-radius:14px;font-weight:700;font-size:14px;background:rgba(255,255,255,.1);border:1px solid var(--line)}
+#sunBar .btns button{flex:1;height:44px;border-radius:14px;font-weight:700;font-size:13px;padding:0 4px;white-space:nowrap;background:rgba(255,255,255,.1);border:1px solid var(--line)}
 #sunBar .btns .go{background:linear-gradient(95deg,#FFD66B,#FF8A3D);color:#1B0E00;border:0}
 .fab.sunf{background:rgba(255,176,32,.16);border-color:rgba(255,176,32,.6)}
 .sunMk{font-size:26px;line-height:1;filter:drop-shadow(0 0 8px rgba(255,190,60,.9));pointer-events:none}
@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.7 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.8 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -336,7 +336,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       <b id="sunClock">12:00</b>
     </div>
     <div id="sunInfo"></div>
-    <div class="btns"><button id="dayMapBtn">🗺 Day map</button><button class="go" id="sunChartBtn">📈 Sun path</button><button id="sunClose">Close</button></div>
+    <div class="btns"><button id="dayMapBtn">🗺 Day map</button><button id="sunVid">🎬 Video</button><button class="go" id="sunChartBtn">📈 Sun path</button><button id="sunClose">Close</button></div>
   </div>
 
   <div id="sheet"></div>
@@ -3555,7 +3555,7 @@ function enterSun(){
   syncSunBar(); renderAll();
 }
 function exitSun(silent){
-  sunStop();
+  sunStop(); if (sunRec) sunRec.cancel = true;
   const was = mode === 'sun'; if (was) mode = 'idle';
   $('#sunBar').style.display = 'none';
   if (was) $('#fabs').style.display = 'flex';
@@ -3576,11 +3576,11 @@ function renderSun(){
   const r = sunRange(), times = `↑ ${r.t.rise != null ? hm(r.t.rise) : '—'} · ↓ ${r.t.set != null ? hm(r.t.set) : '—'}`;
   const elD = sun.el / D2R;
   if (elD <= 0){
-    ['sunShade', 'sunMods', 'sunRay'].forEach(s => map.getSource(s).setData(empty));
+    ['sunShade', 'sunMods', 'sunRay'].forEach(s => map.getSource(s).setData(empty)); sunSt.last = { sun, sc: { total: 0, shaded: [] } };
     if (sunSt.marker){ sunSt.marker.remove(); sunSt.marker = null; }
     $('#sunInfo').innerHTML = `<b>Sun below the horizon</b> · ${times} · UTC${tz >= 0 ? '+' : ''}${tz}`; return;
   }
-  const sc = sunScene(sun, O);
+  const sc = sunScene(sun, O); sunSt.last = { sun, sc };
   // shadow strength = clear-sky beam irradiance the shadow is blocking right now (on a horizontal surface)
   const am = 1 / Math.sin(Math.max(sun.el, 1 * D2R)), dniNow = 1353 * Math.pow(0.7, Math.pow(am, 0.678)), ghiBeam = dniNow * Math.sin(sun.el);
   map.setPaintProperty('sun-shade', 'fill-opacity', 0.1 + 0.55 * Math.min(1, ghiBeam / 900));
@@ -3607,7 +3607,76 @@ function sunPlay(){
     sunSt.min = v; sl.value = v; $('#sunClock').textContent = hm(v); renderSun();
   }, 90);
 }
+// ---- Shadow animation video (sunrise → sunset), recorded on the device with MediaRecorder ----
+const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+let sunRec = null;
+function mapFrame(){   // wait until the map has drawn the new shadows, then grab the WebGL canvas inside a render
+  return new Promise(res => {
+    let done = false; const grab = () => { map.once('render', () => { if (done) return; done = true; res(); }); map.triggerRepaint(); };
+    const to = setTimeout(grab, 1500); map.once('idle', () => { clearTimeout(to); grab(); });
+    map.triggerRepaint();
+  });
+}
+function sunOverlay(g, W, H){
+  const L = sunSt.last, k = Math.min(W, H) / 400, pad = 14 * k, O = sunSite(), tz = sunTz(O);
+  g.save(); g.textBaseline = 'top';
+  const box = (x, y, w, h) => { g.fillStyle = 'rgba(11,14,30,.72)'; g.beginPath(); g.roundRect ? g.roundRect(x, y, w, h, 12 * k) : g.rect(x, y, w, h); g.fill(); };
+  const t1 = project.name || (project.location?.label || 'PV site').split(',')[0], t2 = `${sunSt.date} · ${hm(sunSt.min)} (UTC${tz >= 0 ? '+' : ''}${tz})`;
+  const t3 = L && L.sun.el > 0 ? `Sun ${Math.round(L.sun.az / D2R)}° ${compass(L.sun.az)} · elevation ${(L.sun.el / D2R).toFixed(1)}°` : 'Sun below the horizon';
+  const t4 = L && L.sun.el > 0 && L.sc.total ? `${L.sc.shaded.length}/${L.sc.total} modules shaded · ${fmt(L.sc.powerLost * 100, 1)} % beam power lost` : '';
+  g.font = `700 ${20 * k}px system-ui, sans-serif`; const w = Math.max(...[t1, t2, t3, t4].map((t, i) => (g.font = `${i ? 500 : 700} ${(i ? 15 : 20) * k}px system-ui, sans-serif`, g.measureText(t).width))) + 2 * pad;
+  box(pad, pad, w, (t4 ? 104 : 82) * k);
+  g.fillStyle = '#FFB020'; g.font = `700 ${20 * k}px system-ui, sans-serif`; g.fillText(t1, 2 * pad, pad + 10 * k);
+  g.fillStyle = '#fff'; g.font = `600 ${16 * k}px system-ui, sans-serif`; g.fillText(t2, 2 * pad, pad + 36 * k);
+  g.fillStyle = '#C9CEE6'; g.font = `500 ${14 * k}px system-ui, sans-serif`; g.fillText(t3, 2 * pad, pad + 58 * k); if (t4) g.fillText(t4, 2 * pad, pad + 79 * k);
+  // north arrow, rotated with the map
+  const cx = W - pad - 26 * k, cy = pad + 30 * k; box(cx - 24 * k, cy - 26 * k, 48 * k, 56 * k);
+  g.translate(cx, cy + 2 * k); g.rotate(-map.getBearing() * D2R); g.fillStyle = '#FF5470'; g.beginPath(); g.moveTo(0, -18 * k); g.lineTo(8 * k, 6 * k); g.lineTo(0, 1 * k); g.lineTo(-8 * k, 6 * k); g.closePath(); g.fill();
+  g.fillStyle = '#fff'; g.font = `700 ${12 * k}px system-ui, sans-serif`; g.textAlign = 'center'; g.fillText('N', 0, 9 * k); g.setTransform(1, 0, 0, 1, 0, 0);
+  // day progress bar + credit
+  const r = sunRange(), f = (sunSt.min - r.lo) / Math.max(1, r.hi - r.lo);
+  box(pad, H - pad - 26 * k, W - 2 * pad, 26 * k); g.fillStyle = '#FFB020'; g.fillRect(pad + 8 * k, H - pad - 15 * k, (W - 2 * pad - 16 * k) * f, 4 * k);
+  g.fillStyle = 'rgba(255,255,255,.75)'; g.font = `500 ${11 * k}px system-ui, sans-serif`; g.textAlign = 'right'; g.fillText('SolarScout · Imagery © Esri, Maxar, Earthstar Geographics', W - pad, H - pad - 44 * k);
+  g.restore();
+}
+async function recordSunVideo(){
+  if (sunRec){ sunRec.cancel = true; return; }
+  if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) return toast('This browser cannot record video (try Chrome, or Safari 14.5+)');
+  sunStop();
+  const src = map.getCanvas(), sc = Math.min(1, 1280 / Math.max(src.width, src.height));
+  const cv = document.createElement('canvas'); cv.width = Math.round(src.width * sc / 2) * 2; cv.height = Math.round(src.height * sc / 2) * 2;
+  const g = cv.getContext('2d');
+  const type = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t)) || '';
+  const rec = new MediaRecorder(cv.captureStream(30), { ...(type ? { mimeType: type } : {}), videoBitsPerSecond: 5e6 });
+  const chunks = [], stopped = new Promise(r => rec.onstop = r); rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  const r = sunRange(), keep = sunSt.min, btn = $('#sunVid'), info = $('#sunInfo');
+  sunRec = { cancel: false }; btn.textContent = '■ Stop';
+  const frame = async () => { renderSun(); await mapFrame(); g.drawImage(src, 0, 0, cv.width, cv.height); sunOverlay(g, cv.width, cv.height); };
+  try{
+    // the recorder is paused while a frame renders, so every frame lasts exactly 1/15 s in the video
+    sunSt.min = r.lo; await frame(); rec.start(500);
+    for (let m = r.lo; m <= r.hi && !sunRec.cancel; m += 5){
+      sunSt.min = m; $('#sunTime').value = m; $('#sunClock').textContent = hm(m);
+      if (rec.state === 'recording') rec.pause();
+      await frame();
+      btn.textContent = `■ ${Math.round((m - r.lo) / (r.hi - r.lo) * 100)} %`;
+      rec.resume(); await sleepMs(67);
+    }
+    await sleepMs(900); rec.stop(); await stopped;
+  } catch(e){ try { rec.stop(); } catch(_){} toast('Recording failed: ' + e.message); }
+  const cancelled = sunRec.cancel; sunRec = null; btn.textContent = '🎬 Video';
+  sunSt.min = keep; syncSunBar(); renderSun();
+  if (cancelled || !chunks.length) return toast(cancelled ? 'Recording stopped' : 'Nothing recorded');
+  const mt = rec.mimeType || type || 'video/webm', blob = new Blob(chunks, { type: mt }), ext = /mp4/.test(mt) ? 'mp4' : 'webm';
+  const name = `solarscout-${slug(project.name || 'site')}-shadows-${sunSt.date}.${ext}`;
+  window._lastVideo = { size: blob.size, type: mt, name };
+  const file = new File([blob], name, { type: mt });
+  if (navigator.canShare && navigator.canShare({ files: [file] }) && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)){ try { await navigator.share({ files: [file], title: name }); return; } catch(_){} }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+  toast(`Video saved (${ext.toUpperCase()}, ${fmt(blob.size / 1e6, 1)} MB)`);
+}
 $('#btnSun').onclick = () => enterSun();
+$('#sunVid').onclick = () => recordSunVideo();
 $('#compass').onclick = () => { if (map) map.easeTo({ bearing: 0, duration: 400 }); };
 $('#sunClose').onclick = () => exitSun();
 $('#sunPlay').onclick = () => sunPlay();
