@@ -2776,7 +2776,7 @@ function openResults(){
     </div>${cumSVG(fc.flows, fc.capex)}` : `<div class="note">Enter the energy value and the cost to see payback, LCOE and NPV.</div>`}
     <h4>④ Export</h4>
     <button class="btn-primary go-btn" id="xPdf" style="margin-top:6px">📄 Client report (PDF)</button>
-    <div class="rowBtns" style="flex-wrap:wrap"><button class="sbtn" id="xDxf">📐 Drawing (DXF)</button><button class="sbtn" id="xPvs">⤓ PVsyst summary (CSV)</button><button class="sbtn" id="xMods">⤓ Modules (CSV)</button></div>
+    <div class="rowBtns" style="flex-wrap:wrap"><button class="sbtn" id="xDxf">📐 DXF</button><button class="sbtn" id="xPvs">⤓ PVsyst CSV</button><button class="sbtn" id="xMods">⤓ Modules CSV</button></div>
     <div class="note">DXF: AutoCAD R12, metres, north = +Y, layers ROOF / OBSTACLES / MODULES / STRINGS / CABLES / DCBOX / TEXT. PVsyst summary: one row per orientation with tilt, PVsyst azimuth, pitch, band width, strings and losses, ready to copy into the PVsyst system and shading dialogs.</div>
     ${navFooter(11)}`);
   $('#xPdf').onclick = exportReport; $('#xDxf').onclick = exportDXF; $('#xPvs').onclick = exportPVsyst; $('#xMods').onclick = exportModulesCsv;
