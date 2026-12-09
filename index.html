@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.2 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.3 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -2357,7 +2357,7 @@ const PVW_HOSTS = ['https://developer.nrel.gov', 'https://developer.nlr.gov'];
 const LOSS_DEF = { soiling: 2, mismatch: 2, connections: 0.5, lid: 1.5, nameplate: 1, availability: 1, age: 0 };
 function resProject(){
   project.res = Object.assign({ dataset: 'nsrdb', invEff: 97, losses: { ...LOSS_DEF }, useCheck: true }, project.res || {});
-  project.fin = Object.assign({ tariff: '', costWp: '', capex: '', om: 1, deg: 0.4, esc: 0, years: 25, disc: 8 }, project.fin || {});
+  project.fin = Object.assign({ tariff: '', costWp: '', capex: '', om: 1, deg: 0.4, esc: 0, years: 25, disc: 8, co2: 0.7 }, project.fin || {});
   return project.res;
 }
 // DC + AC cable losses (energy) from step 10; ≈ voltage drop at Imp × 0.6 (cables carry less than Imp most hours)
@@ -2387,7 +2387,7 @@ function pvwArrays(a){
 }
 async function callPVWatts(params){
   const key = (LS.get(K_NREL, '') || '').trim() || 'DEMO_KEY';
-  const q = new URLSearchParams({ api_key: key, timeframe: 'monthly', radius: '0', ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])) });
+  const q = new URLSearchParams({ api_key: key, timeframe: 'hourly', radius: '0', ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])) });
   let lastErr = null;
   for (const h of PVW_HOSTS){
     try{
@@ -2400,22 +2400,68 @@ async function callPVWatts(params){
   }
   throw new Error(lastErr || 'PVWatts unavailable');
 }
+// PVWatts V5/V8 inverter model (Dobos 2014): η(ζ) = η_nom/η_ref·(−0.0162ζ − 0.0059/ζ + 0.9858), η_ref = 0.9637
+function pvwInv(pdc, pac0, etaNom){
+  if (pdc <= 0) return { un: 0, ac: 0 };
+  const pdc0 = pac0 / etaNom, z = pdc / pdc0, eta = etaNom / 0.9637 * (-0.0162 * z - 0.0059 / z + 0.9858), un = Math.max(0, eta * pdc);
+  return { un, ac: Math.min(pac0, un) };
+}
+const MDAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const HOUR_M = (() => { const r = []; MDAYS.forEach((d, m) => { for (let i = 0; i < d * 24; i++) r.push(m); }); return r; })();
+// Hourly aggregation → monthly energy, month × hour profile and a PVsyst-style loss chain (only aggregates are stored)
+function hourlyAgg(out, L, total, gamma, etaNom){
+  const H = out[0]?.o?.ac; if (!Array.isArray(H) || H.length < 8760) return null;
+  const kwpT = out.reduce((x, r) => x + r.prm.system_capacity, 0), pac0 = out.reduce((x, r) => x + r.prm.system_capacity / r.prm.dc_ac_ratio, 0) * 1000;
+  const prof = Array.from({ length: 12 }, () => Array(24).fill(0)), monthly = Array(12).fill(0);
+  let yref = 0, tl = 0, dcS = 0, unS = 0, acS = 0, peak = 0, clipH = 0, tw = 0, twN = 0;
+  for (let h = 0; h < 8760; h++){
+    let dc = 0, ref = 0;
+    for (const r of out){ const g = +r.o.poa[h] || 0, kw = r.prm.system_capacity, tc = r.o.tcell ? +r.o.tcell[h] : 25;
+      ref += g * kw; tl += g * kw * gamma * (tc - 25); dc += Math.max(0, +r.o.dc[h] || 0);
+      if (g > 0){ tw += g * kw * tc; twN += g * kw; } }
+    let ac, un;
+    if (out.length === 1){ ac = Math.max(0, +H[h] || 0); un = ac < pac0 * 0.995 ? ac : Math.max(ac, pvwInv(dc, pac0, etaNom).un); }
+    else { const v = pvwInv(dc, pac0, etaNom); ac = v.ac; un = v.un; }
+    yref += ref; dcS += dc; unS += un; acS += ac;
+    if (ac >= pac0 * 0.995 && un > ac) clipH++;
+    peak = Math.max(peak, ac);
+    const m = HOUR_M[h]; prof[m][h % 24] += ac / 1000; monthly[m] += ac / 1000;
+  }
+  yref /= 1000; tl /= -1000; dcS /= 1000; unS /= 1000; acS /= 1000;   // kWh (tl > 0 = loss)
+  // Chain: Yref → shading → soiling → temperature → IAM/spectral/low light → other DC losses → inverter → clipping
+  // PVWatts: dc = Yref · kT · kO · Π(1 − Li). kT from tcell and γ; kO is the remainder (IAM, spectrum, low irradiance).
+  const f = k => 1 - (+L[k] || 0) / 100, kT = yref > 0 ? 1 - tl / yref : 1;
+  const kO = yref > 0 ? dcS / (1 - total / 100) / (yref * kT) : 1;
+  const chain = []; let e = yref;
+  const step = (k, lbl, newE) => { chain.push({ k, lbl, ein: e, loss: e - newE, pct: e > 0 ? (e - newE) / e * 100 : 0 }); e = newE; };
+  step('shading', 'Near shading (step 8)', e * f('shading'));
+  step('soiling', 'Soiling', e * f('soiling'));
+  step('temp', 'Module temperature', e * kT);
+  step('optic', 'IAM, spectrum & low irradiance', e * kO);
+  [['mismatch', 'Mismatch'], ['wiring', 'DC/AC wiring (step 10)'], ['connections', 'Connections'], ['lid', 'LID'], ['nameplate', 'Nameplate'], ['age', 'Age'], ['availability', 'Availability']]
+    .forEach(([k, lbl]) => { if (+L[k]) step(k, lbl, e * f(k)); });
+  step('inv', 'Inverter efficiency', e - (dcS - unS));
+  step('clip', 'Inverter clipping (AC limit)', e - (unS - acS));
+  return { monthly, prof, yref, dc: dcS, ac: acS, chain, peak: peak / 1000, pac0: pac0 / 1000, clipH, tcell: twN ? tw / twN : null, kwp: kwpT };
+}
 async function runYield(done){
-  const R = resProject(), O = sunSite(), areas = project.areas.filter(a => a.modules?.length);
+  const R = resProject(), areas = project.areas.filter(a => a.modules?.length);
   for (const a of areas){
-    const { L, total } = areaLosses(a), p = panelById(a.settings.panelId);
+    const { L, total } = areaLosses(a), p = panelById(a.settings.panelId), mt = (p.eff || 0) >= 20 ? 1 : 0;
     const arrs = pvwArrays(a), out = [];
     for (const ar of arrs){
       const { part, ...prm } = ar;
       if (prm.system_capacity <= 0) continue;
       const js = await callPVWatts({ ...prm, lat: centroid(a.ring)[1].toFixed(5), lon: centroid(a.ring)[0].toFixed(5), losses: total.toFixed(2),
-        module_type: (p.eff || 0) >= 20 ? 1 : 0, inv_eff: R.invEff, dataset: R.dataset });
+        module_type: mt, inv_eff: R.invEff, dataset: R.dataset });
       out.push({ part, prm, o: js.outputs, station: js.station_info });
     }
-    const monthly = Array.from({ length: 12 }, (_, m) => out.reduce((x, r) => x + (r.o.ac_monthly?.[m] || 0), 0));
+    const hA = hourlyAgg(out, L, total, mt ? -0.0035 : -0.0037, R.invEff / 100);
+    const monthly = hA ? hA.monthly : Array.from({ length: 12 }, (_, m) => out.reduce((x, r) => x + (r.o.ac_monthly?.[m] || 0), 0));
     const poa = Array.from({ length: 12 }, (_, m) => out.reduce((x, r) => x + (r.o.poa_monthly?.[m] || 0) * r.prm.system_capacity, 0) / Math.max(1e-9, out.reduce((x, r) => x + r.prm.system_capacity, 0)));
     const st = out[0]?.station || {};
     a.yield = { src: 'pvwatts', at: Date.now(), sig: sigOf(a), kwp: a.stats.kwp, monthly, poa, losses: L, lossTotal: total, arrays: out.map(r => ({ part: r.part, ...r.prm, annual: r.o.ac_annual })),
+      hourly: hA ? { prof: hA.prof.map(r => r.map(v => +v.toFixed(2))), chain: hA.chain, yref: hA.yref, ac: hA.ac, peak: hA.peak, pac0: hA.pac0, clipH: hA.clipH, tcell: hA.tcell } : null,
       station: { city: st.city, country: st.country, lat: st.lat, lon: st.lon, distance: st.distance, source: st.weather_data_source || st.solar_resource_file } };
   }
   markDirty(); done && done();
@@ -2439,7 +2485,56 @@ function finCalc(T){
     if (payback == null && cum >= 0 && cf > 0) payback = n - 1 + (-prev) / cf;
     flows.push({ n, E, cf, cum });
   }
-  return { capex, tariff, payback, npv, lcoe: eSum ? costSum / eSum : null, total: cum + capex, flows, N, ok: capex > 0 && tariff > 0 };
+  const co2 = (+F.co2 >= 0 && F.co2 !== '' ? +F.co2 : 0.7);
+  return { capex, tariff, payback, npv, lcoe: eSum ? costSum / eSum : null, total: cum + capex, flows, N, ok: capex > 0 && tariff > 0,
+    irr: irrCalc([-capex, ...flows.map(f => f.cf)]), co2Y: T.annual * co2 / 1000, co2Life: eSum * co2 / 1000, eSum };
+}
+// IRR by bisection on NPV(r) = 0 (cash flows are one outflow then inflows, so the root is unique)
+function irrCalc(cf){
+  const npv = r => cf.reduce((x, c, n) => x + c / Math.pow(1 + r, n), 0);
+  if (!(cf[0] < 0) || cf.slice(1).reduce((x, y) => x + y, 0) <= -cf[0]) return null;
+  let lo = -0.99, hi = 1;
+  if (npv(hi) > 0) return hi;
+  for (let i = 0; i < 100; i++){ const m = (lo + hi) / 2; if (npv(m) > 0) lo = m; else hi = m; }
+  return (lo + hi) / 2;
+}
+// Loss diagram aggregated over all areas with hourly PVWatts results
+function lossChainTotals(areas){
+  const A = areas.filter(a => a.yield?.hourly?.chain && a.yield.sig === sigOf(a)); if (!A.length) return null;
+  const by = {}, order = []; let yref = 0, ac = 0;
+  A.forEach(a => { const h = a.yield.hourly; yref += h.yref; ac += h.ac;
+    h.chain.forEach(c => { if (!by[c.k]){ by[c.k] = { k: c.k, lbl: c.lbl, ein: 0, loss: 0 }; order.push(c.k); } by[c.k].ein += c.ein; by[c.k].loss += c.loss; }); });
+  const poaY = A.reduce((x, a) => x + (a.yield.poa || []).reduce((p, q) => p + q, 0) * a.yield.kwp, 0) / A.reduce((x, a) => x + a.yield.kwp, 0);
+  return { yref, ac, poaY, partial: A.length < areas.length, rows: order.map(k => ({ ...by[k], pct: by[k].ein ? by[k].loss / by[k].ein * 100 : 0 })) };
+}
+function lossDiagramHTML(T){
+  const LC = lossChainTotals(T.areas); if (!LC) return '';
+  const mx = LC.yref, bar = (e, c) => `<div style="height:6px;border-radius:3px;background:${c};width:${Math.max(1, e / mx * 100)}%"></div>`;
+  let e = LC.yref;
+  const rows = LC.rows.filter(r => Math.abs(r.pct) >= 0.005).map(r => { e -= r.loss; const neg = r.loss < 0;
+    return `<div style="display:grid;grid-template-columns:1fr 64px 66px;gap:6px;align-items:center;font-size:12px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,.05)">
+      <div>${esc(r.lbl)}${bar(Math.abs(r.loss) * 4, neg ? '#2EE6A8' : '#FF5470')}</div>
+      <div style="text-align:right;color:${neg ? 'var(--accent)' : 'var(--danger)'}">${neg ? '+' : '−'}${fmt(Math.abs(r.pct), 2)} %</div>
+      <div style="text-align:right;color:var(--muted);white-space:nowrap">${fmt(e, 0)}</div></div>`; }).join('');
+  return `<h4>Loss diagram</h4>
+    <div style="display:grid;grid-template-columns:1fr 74px;gap:6px;font-size:12px;padding:4px 0"><div><b>Reference yield</b> · POA ${fmt(LC.poaY, 0)} kWh/m² × kWp${bar(LC.yref, '#FFB020')}</div><div style="text-align:right;white-space:nowrap"><b>${fmt(LC.yref, 0)}</b><br><small style="color:var(--muted)">kWh</small></div></div>
+    ${rows}
+    <div style="display:grid;grid-template-columns:1fr 74px;gap:6px;font-size:12px;padding:6px 0"><div><b>AC energy</b> · PR ${fmt(LC.ac / LC.yref * 100, 1)} %${bar(LC.ac, '#2EE6A8')}</div><div style="text-align:right;white-space:nowrap"><b>${fmt(LC.ac, 0)}</b><br><small style="color:var(--muted)">kWh</small></div></div>
+    <div class="note">Built from the 8 760 PVWatts hours: temperature from the hourly cell temperature and the module coefficient (−0.35/−0.37 %/K), inverter efficiency and clipping from the PVWatts inverter curve, IAM/spectrum/low irradiance as the remainder of the PVWatts DC model. Green rows are gains (cold hours).${LC.partial ? ' Areas without hourly data are not included.' : ''}</div>`;
+}
+function profileHTML(T){
+  const A = T.areas.filter(a => a.yield?.hourly?.prof && a.yield.sig === sigOf(a)); if (!A.length) return '';
+  const P = Array.from({ length: 12 }, (_, m) => Array.from({ length: 24 }, (_, h) => A.reduce((x, a) => x + a.yield.hourly.prof[m][h], 0) / MDAYS[m]));
+  const hrs = [...Array(24).keys()].filter(h => P.some(r => r[h] > 0.005)), mx = Math.max(...P.flat());
+  const pk = A.reduce((x, a) => x + a.yield.hourly.peak, 0), pac = A.reduce((x, a) => x + a.yield.hourly.pac0, 0), clipH = Math.max(...A.map(a => a.yield.hourly.clipH || 0));
+  const tw = A.filter(a => a.yield.hourly.tcell != null), tc = tw.length ? tw.reduce((x, a) => x + a.yield.hourly.tcell * a.yield.kwp, 0) / tw.reduce((x, a) => x + a.yield.kwp, 0) : null;
+  return `<h4>Average day by month (kW AC)</h4>
+    <div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:10px;width:100%">
+      <tr><td></td>${hrs.map(h => `<td style="text-align:center;color:var(--muted)">${h}</td>`).join('')}</tr>
+      ${P.map((r, m) => `<tr><td style="color:var(--muted);padding-right:4px">${MON3[m]}</td>${hrs.map(h => `<td style="text-align:center;background:rgba(255,176,32,${(0.08 + 0.85 * r[h] / mx).toFixed(2)});border:1px solid rgba(255,255,255,.05);padding:3px 0">${r[h] < 0.05 ? '' : r[h] < 10 ? fmt(r[h], 1) : Math.round(r[h])}</td>`).join('')}</tr>`).join('')}
+    </table></div>
+    <div class="stats"><div class="stat"><b>${fmt(pk, 1)}</b><small>peak kW AC (of ${fmt(pac, 1)})</small></div><div class="stat"><b>${clipH}</b><small>hours clipped</small></div><div class="stat"><b>${tc != null ? fmt(tc, 0) + ' °C' : '—'}</b><small>cell temp. (sun-weighted)</small></div></div>
+    <div class="note">Hours are local standard time from the weather file. Use the profile to match daytime loads and to size batteries for hybrid/off-grid systems.</div>`;
 }
 function barsSVG(vals, color, unit){
   const W = 330, H = 70, mx = Math.max(1, ...vals), bw = W / vals.length;
@@ -2479,6 +2574,7 @@ function openResults(){
     ${barsSVG(T.monthly, '#FFB020', 'kWh')}
     <div class="note">${T.areas.map(a => `${esc(a.name)}: ${fmt(a.yield.monthly.reduce((x, y) => x + y, 0), 0)} kWh · ${fmt(a.yield.kwp, 2)} kWp${a.yield.src === 'manual' ? ' · manual' : ` · ${a.yield.arrays.map(r => `${r.part} ${r.tilt}°/${r.azimuth}°`).join(', ')}`}${a.yield.sig !== sigOf(a) ? ' · <b style="color:var(--sun)">layout changed — recalculate</b>' : ''}`).join('<br>')}
     ${st ? `<br>Weather: ${esc([st.city, st.country].filter(Boolean).join(', ') || 'station')} ${st.distance != null ? `(${fmt(st.distance / 1000, 0)} km)` : ''} ${st.source ? '· ' + esc(st.source) : ''}` : ''}</div>` : ''}
+    ${T.annual ? lossDiagramHTML(T) + profileHTML(T) : ''}
     <details style="margin-top:12px"><summary class="lbl2" style="cursor:pointer">✍ Enter monthly kWh manually (if PVWatts is unreachable)</summary>
       ${areas.map(a => `<div class="inpLbl" style="margin-top:8px">${esc(a.name)} — 12 values Jan→Dec, comma or space separated</div><div class="inp" style="height:auto;padding:6px 10px"><input data-man="${a.id}" placeholder="e.g. 4100 4600 6200 …" value="${a.yield?.src === 'manual' ? a.yield.monthly.map(v => Math.round(v)).join(' ') : ''}"></div>`).join('')}
     </details>
@@ -2492,11 +2588,15 @@ function openResults(){
       <div><div class="inpLbl">Energy price escalation</div>${num('F_esc', F.esc, '%/yr')}</div>
       <div><div class="inpLbl">Period</div>${num('F_years', F.years, 'yr')}</div>
       <div><div class="inpLbl">Discount rate (NPV)</div>${num('F_disc', F.disc, '%')}</div>
+      <div><div class="inpLbl">Grid / diesel emission factor</div>${num('F_co2', F.co2, 'kg/kWh', '0.7')}</div><div></div>
     </div>
     ${fc && fc.ok ? `<div class="stats">
       <div class="stat"><b>${fc.payback != null ? fmt(fc.payback, 1) + ' yr' : '> ' + fc.N}</b><small>simple payback</small></div>
       <div class="stat"><b>$${fmt(fc.lcoe, 3)}</b><small>LCOE /kWh</small></div>
       <div class="stat"><b>$${fmt(fc.npv / 1000, 1)}k</b><small>NPV @ ${F.disc} %</small></div>
+      <div class="stat"><b>${fc.irr == null ? '—' : fc.irr >= 1 ? '> 100 %' : fmt(fc.irr * 100, 1) + ' %'}</b><small>IRR (${fc.N} yr)</small></div>
+      <div class="stat"><b>${fmt(fc.co2Y, 1)} t</b><small>CO₂ avoided / yr</small></div>
+      <div class="stat"><b>${fmt(fc.co2Life, 0)} t</b><small>CO₂ over ${fc.N} yr</small></div>
       <div class="stat" style="grid-column:span 3"><b style="font-size:14px">CAPEX $${fmt(fc.capex, 0)} · ${fc.N}-year net savings $${fmt(fc.total - fc.capex, 0)}</b><small>first-year savings $${fmt(fc.flows[0].cf, 0)} · cumulative cash flow below</small></div>
     </div>${cumSVG(fc.flows, fc.capex)}` : `<div class="note">Enter the energy value and the cost to see payback, LCOE and NPV.</div>`}
     ${navFooter(11)}`);
