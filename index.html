@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.4 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.5 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -929,7 +929,7 @@ const slug = t => (t || 'site').toLowerCase().replace(/[^a-z0-9]+/g, '-').replac
 function exportProjects(list, name){
   const used = new Set(); list.forEach(p => p.areas.forEach(a => used.add(a.settings.panelId)));
   const panels = LS.get(K_PANELS, []).filter(x => used.has(x.id));
-  const invUsed = new Set(); list.forEach(p => (p.areas || []).forEach(a => (a.inverters || []).forEach(i => invUsed.add(i.invId))));
+  const invUsed = new Set(); list.forEach(p => (p.areas || []).forEach(a => { (a.inverters || []).forEach(i => invUsed.add(i.invId)); if (a.elec?.invId) invUsed.add(a.elec.invId); }));
   const inverters = LS.get(K_INV, []).filter(x => invUsed.has(x.id));
   download(`solarscout-${slug(name)}-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ solarscout: 1, exportedAt: new Date().toISOString(), projects: list, panels, inverters }, null, 1));
   toast(`Exported ${list.length} project(s)`);
@@ -2768,7 +2768,11 @@ function openResults(){
       <div class="stat"><b>${fmt(fc.co2Life, 0)} t</b><small>CO₂ over ${fc.N} yr</small></div>
       <div class="stat" style="grid-column:span 3"><b style="font-size:14px">CAPEX $${fmt(fc.capex, 0)} · ${fc.N}-year net savings $${fmt(fc.total - fc.capex, 0)}</b><small>first-year savings $${fmt(fc.flows[0].cf, 0)} · cumulative cash flow below</small></div>
     </div>${cumSVG(fc.flows, fc.capex)}` : `<div class="note">Enter the energy value and the cost to see payback, LCOE and NPV.</div>`}
+    <h4>④ Export</h4>
+    <div class="rowBtns" style="flex-wrap:wrap"><button class="sbtn" id="xDxf">📐 Drawing (DXF)</button><button class="sbtn" id="xPvs">⤓ PVsyst summary (CSV)</button><button class="sbtn" id="xMods">⤓ Modules (CSV)</button></div>
+    <div class="note">DXF: AutoCAD R12, metres, north = +Y, layers ROOF / OBSTACLES / MODULES / STRINGS / CABLES / DCBOX / TEXT. PVsyst summary: one row per orientation with tilt, PVsyst azimuth, pitch, band width, strings and losses, ready to copy into the PVsyst system and shading dialogs.</div>
     ${navFooter(11)}`);
+  $('#xDxf').onclick = exportDXF; $('#xPvs').onclick = exportPVsyst; $('#xMods').onclick = exportModulesCsv;
   $('#nrelKey').onchange = e => { LS.set(K_NREL, e.target.value.trim()); toast('Key saved on this device'); };
   sh.querySelectorAll('[data-seg="dataset"] button').forEach(b => b.onclick = () => { R.dataset = b.dataset.v; markDirty(); openResults(); });
   sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const k = i.dataset.num, v = i.value.trim().replace(',', '.'), x = +v;
@@ -2782,6 +2786,81 @@ function openResults(){
     markDirty(); openResults(); });
   $('#runY').onclick = () => { $('#runY').innerHTML = '<span class="spinner"></span> Asking PVWatts…'; $('#runY').disabled = true;
     runYield(() => openResults()).catch(err => { $('#runY').disabled = false; $('#runY').textContent = '▶ Try again'; $('#yErr').textContent = 'PVWatts: ' + err.message + '. Check the key and connection, or enter monthly values manually below.'; }); };
+}
+// ---- Exports: DXF drawing (R12 ASCII, metres) and PVsyst design summary -------
+function projOrigin(){ const A = project.areas.filter(a => a.ring?.length); return A.length ? centroid(A[0].ring) : (project.site ? [project.site.lng, project.site.lat] : [0, 0]); }
+function buildDXF(){
+  const O = projOrigin(), P = makeProj(O), out = [], f6 = v => (+v).toFixed(4);
+  const g = (c, v) => out.push(String(c), String(v));
+  const LAY = [['ROOF', 2], ['OBSTACLES', 1], ['MODULES', 5], ['STRINGS', 3], ['STRING_LABELS', 3], ['CABLES', 6], ['DCBOX', 30], ['TEXT', 7], ['NORTH', 7]];
+  const hex2aci = h => { const r = parseInt(h.slice(1, 3), 16), gg = parseInt(h.slice(3, 5), 16), b = parseInt(h.slice(5, 7), 16), hue = (Math.atan2(Math.sqrt(3) * (gg - b), 2 * r - gg - b) / D2R + 360) % 360; return 10 + (Math.round(hue / 15) % 24) * 10; };
+  const poly = (layer, pts, closed, color) => { g(0, 'POLYLINE'); g(8, layer); if (color) g(62, color); g(66, 1); g(10, 0); g(20, 0); g(30, 0); g(70, closed ? 1 : 0); pts.forEach(q => { const v = P.fwd(q); g(0, 'VERTEX'); g(8, layer); g(10, f6(v[0])); g(20, f6(v[1])); g(30, 0); }); g(0, 'SEQEND'); g(8, layer); };
+  const text = (layer, v, h, t, rot = 0) => { g(0, 'TEXT'); g(8, layer); g(10, f6(v[0])); g(20, f6(v[1])); g(30, 0); g(40, h); g(1, String(t).replace(/[^\x20-\x7E]/g, '')); if (rot) g(50, (+rot).toFixed(2)); g(72, 1); g(11, f6(v[0])); g(21, f6(v[1])); g(31, 0); };
+  const line = (layer, a, b) => { g(0, 'LINE'); g(8, layer); g(10, f6(a[0])); g(20, f6(a[1])); g(30, 0); g(11, f6(b[0])); g(21, f6(b[1])); g(31, 0); };
+  g(0, 'SECTION'); g(2, 'HEADER'); g(9, '$ACADVER'); g(1, 'AC1009'); g(9, '$INSUNITS'); g(70, 6); g(0, 'ENDSEC');
+  g(0, 'SECTION'); g(2, 'TABLES');
+  g(0, 'TABLE'); g(2, 'LTYPE'); g(70, 1); g(0, 'LTYPE'); g(2, 'CONTINUOUS'); g(70, 0); g(3, 'Solid line'); g(72, 65); g(73, 0); g(40, 0); g(0, 'ENDTAB');
+  g(0, 'TABLE'); g(2, 'LAYER'); g(70, LAY.length); LAY.forEach(([n, c]) => { g(0, 'LAYER'); g(2, n); g(70, 0); g(62, c); g(6, 'CONTINUOUS'); }); g(0, 'ENDTAB');
+  g(0, 'ENDSEC');
+  g(0, 'SECTION'); g(2, 'ENTITIES');
+  let xmin = Infinity, ymin = Infinity, xmax = -Infinity, ymax = -Infinity;
+  project.areas.forEach(a => {
+    a.ring.forEach(q => { const v = P.fwd(q); xmin = Math.min(xmin, v[0]); xmax = Math.max(xmax, v[0]); ymin = Math.min(ymin, v[1]); ymax = Math.max(ymax, v[1]); });
+    poly('ROOF', a.ring, true);
+    const st = a.stats, c = P.fwd(centroid(a.ring));
+    text('TEXT', [c[0], c[1] + 0.4], 0.5, a.name);
+    if (st) text('TEXT', [c[0], c[1] - 0.4], 0.3, `${st.count} x ${panelById(a.settings.panelId).pmax} W = ${st.kwp.toFixed(2)} kWp`);
+    (a.modules || []).forEach(m => poly('MODULES', m, true));
+    const ang = st?.ang != null ? st.ang / D2R : st ? 90 - st.rowBearing : 0, rot = ((ang % 180) + 180) % 180, rr = rot > 90 ? rot - 180 : rot;
+    (a.strings?.list || []).forEach(x => { const ch = x.mods.map(i => a.modules[i]).filter(Boolean).map(centroid); if (ch.length > 1) poly('STRINGS', ch, false, hex2aci(x.color || '#2EE6A8'));
+      if (ch.length) text('STRING_LABELS', P.fwd(ch[Math.floor(ch.length / 2)]), 0.22, x.label, rr); });
+    const cb = a.strings?.list?.length && a.elec ? calcCabling(a) : null;
+    if (cb){ cb.strings.forEach(x => x.paths.forEach(pth => poly('CABLES', pth, false)));
+      if (a.cab?.pos){ const v = P.fwd(a.cab.pos); poly('DCBOX', [[-0.3, -0.2], [0.3, -0.2], [0.3, 0.2], [-0.3, 0.2]].map(d => P.inv([v[0] + d[0], v[1] + d[1]])), true); text('DCBOX', [v[0], v[1] + 0.45], 0.25, 'DC BOX'); } }
+  });
+  (project.obstacles || []).forEach(o => { poly('OBSTACLES', o.ring, true); text('OBSTACLES', P.fwd(centroid(o.ring)), 0.25, `${o.kind || 'obstacle'} h=${(+o.height || 0).toFixed(1)} m`); });
+  if (isFinite(xmin)){
+    const nx = xmax + 3, ny = ymax - 1;
+    line('NORTH', [nx, ny - 2], [nx, ny]); line('NORTH', [nx, ny], [nx - 0.4, ny - 0.7]); line('NORTH', [nx, ny], [nx + 0.4, ny - 0.7]);
+    text('NORTH', [nx, ny + 0.5], 0.5, 'N');
+    text('TEXT', [(xmin + xmax) / 2, ymin - 2], 0.5, `${project.name || 'SolarScout project'} - origin ${O[1].toFixed(6)}, ${O[0].toFixed(6)} (WGS84) - units m`);
+  }
+  g(0, 'ENDSEC'); g(0, 'EOF');
+  return out.join('\r\n') + '\r\n';
+}
+function exportDXF(){ if (!project.areas.length) return toast('Draw a roof area first'); download(`solarscout-${slug(project.name || 'project')}.dxf`, buildDXF(), 'application/dxf'); toast('DXF exported (metres, north = +Y)'); }
+// PVsyst conventions: azimuth 0 = south, east −, west +; sheds pitch and collector band width
+function pvsystRows(){
+  const rows = [], T0 = siteTemps(), O = projOrigin();
+  project.areas.filter(a => a.modules?.length).forEach(a => {
+    const st = a.stats, s = a.settings, p = panelById(s.panelId), e = a.elec, inv = e && invById(e.invId), d = inv ? designStrings(a) : null;
+    const ck = project.check?.areas?.[a.id], cab = a.strings?.list?.length && inv ? calcCabling(a) : null;
+    const tilt = s.mount === 'flush' ? (st.tilt ?? (+s.pitch || 0)) : (+s.tilt || 0);
+    const pvAz = az => Math.round((((az / D2R) % 360 + 360) % 360 - 180) * 10) / 10;
+    const faceAz = +s.pitch > 0 && s.mount === 'flush' ? (+s.slopeAz || 0) * D2R : st.faceAz ?? Math.PI;
+    const band = ((st.primary === 'landscape' ? p.width : p.length) / 1000) * (st.stack || 1), flush = s.mount === 'flush';
+    const parts = s.mount === 'ew' && st.faceAz2 != null ? [['A', st.faceAz], ['B', st.faceAz2]] : [[null, faceAz]];
+    parts.forEach(([f, az]) => {
+      const idx = a.modules.map((_, i) => i).filter(i => !f || ((a.faces || [])[i] === 'B' ? 'B' : 'A') === f), set = new Set(idx);
+      const ss = d ? d.strings.filter(x => x.inv >= 0 && x.mods.some(i => set.has(i))) : [];
+      rows.push({
+        'Sub-array': a.name + (f ? ` ${compass(az)} face` : ''), 'Latitude': O[1].toFixed(5), 'Longitude': O[0].toFixed(5),
+        'Mounting': s.mount, 'Tilt (deg)': (+tilt).toFixed(1), 'Azimuth PVsyst (deg, S=0, E-, W+)': +tilt ? pvAz(az) : 0,
+        'Pitch (m)': flush ? '' : (st.pitch || 0).toFixed(2), 'Collector band width (m)': flush ? '' : band.toFixed(3), 'GCR': flush ? '' : (band / (st.pitch || band)).toFixed(3),
+        'Module': `${p.manufacturer} ${p.model}`, 'Pnom (Wp)': p.pmax, 'Modules': idx.length, 'kWp': (idx.length * p.pmax / 1000).toFixed(2),
+        'Modules in series': [...new Set(ss.map(x => x.n))].join('/'), 'Strings': ss.length, 'Inverter': inv ? `${inv.manufacturer} ${inv.model}` : '', 'Inverters (area)': d ? d.nInv : '',
+        'MPPTs used': d ? new Set(ss.map(x => x.inv + '-' + x.mppt)).size : '', 'DC/AC ratio (area)': d ? (st.kwp / (d.nInv * inv.pac)).toFixed(2) : '',
+        'Near shading loss (%)': ck && ck.sig === sigOf(a) ? ck.mean.toFixed(2) : '', 'DC ohmic loss at STC (%)': cab ? (cab.strings.reduce((x, y) => x + y.vd, 0) / cab.strings.length).toFixed(2) : '',
+        'AC ohmic loss at STC (%)': cab ? cab.vdac.toFixed(2) : '', 'Tmin (C)': T0.tMin, 'Tmax (C)': T0.tMax
+      });
+    });
+  });
+  return rows;
+}
+function exportPVsyst(){
+  const rows = pvsystRows(); if (!rows.length) return toast('No modules yet');
+  const H = Object.keys(rows[0]), q = v => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v;
+  download(`solarscout-${slug(project.name || 'project')}-pvsyst.csv`, [H.map(q).join(','), ...rows.map(r => H.map(k => q(r[k] ?? '')).join(','))].join('\n'), 'text/csv');
 }
 // RESULTS-END =========================================================
 
