@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.3 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.4 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -1137,6 +1137,7 @@ function openStep(n){
   if (st.locked) return toast('Results (yield, financials, report) — coming next');
   if (mode === 'sun') exitSun(true);
   if (mode === 'edit' || mode === 'mods') exitEdit(true);
+  if (mode === 'str') exitStrEdit(true);
   if (mode === 'draw') exitDraw(true);
   viewCheck = st.k === 'check' || (keepLoss && !['elec', 'cable'].includes(st.k)); if (st.k === 'check') keepLoss = true; if (['elec', 'cable'].includes(st.k)) keepLoss = false; viewCab = st.k === 'cable';
   curStep = st.k;
@@ -1304,6 +1305,7 @@ function renderAll(){
   const mods = [];
   project.areas.forEach(a => {
     const col = {}; (a.strings?.list || []).forEach(s => s.mods.forEach(i => col[i] = s.color));
+    if (mode === 'str' && se.id === a.id) se.cur.forEach(i => col[i] = '#FFFFFF');
     const ck = viewCheck && project.check?.areas?.[a.id], ckOk = ck && ck.sig === sigOf(a);
     (a.modules || []).forEach((m, i) => mods.push({ type: 'Feature', properties: { areaId: a.id, i, o: (a.orients || [])[i] || 'P', c: ckOk ? lossColor(ck.losses[i] || 0) : a.strings && !viewCheck ? (col[i] || '#3A3F55') : null }, geometry: { type: 'Polygon', coordinates: [ringClosed(m)] } }));
   });
@@ -1319,8 +1321,8 @@ function renderAll(){
   renderSun();
   const sel = areaById(selectedAreaId);
   if (mode === 'edit' && ed.kind === 'obs'){ const ob = obsById(ed.id); renderEdgeLabels(ob ? ob.ring : [], true, false); }
-  else if (mode !== 'draw' && mode !== 'mods') renderEdgeLabels(sel ? sel.ring : [], true, !!sel);
-  else if (mode === 'mods') renderEdgeLabels([], true, false);
+  else if (mode !== 'draw' && mode !== 'mods' && mode !== 'str') renderEdgeLabels(sel ? sel.ring : [], true, !!sel);
+  else if (mode === 'mods' || mode === 'str') renderEdgeLabels([], true, false);
   $('#obsLbl').style.display = project.areas.length && !(project.obstacles || []).length ? '' : 'none';
   renderStringLabels(); renderShadeMap(); renderCables(); renderLossLegend();
 }
@@ -1393,6 +1395,7 @@ function updateDrawBar(){
 function onMapClick(e){
   if (mode === 'sun' || mode === 'edit') return;
   if (mode === 'mods') return meClick(e);
+  if (mode === 'str') return seClick(e);
   if (mode === 'place'){ const a = areaById(placeFor); mode = 'idle'; $('#fabs').style.display = 'flex'; if (a){ cabArea(a); a.cab.pos = [e.lngLat.lng, e.lngLat.lat]; a.cab.auto = false; if (a.elec) runStrings(a); markDirty(); openCabling(a.id); } return; }
   if (mode === 'draw'){
     if (draft.length >= 3){
@@ -1869,7 +1872,8 @@ function invById(id){ return allInverters().find(p => p.id === id) || null; }
 const arr = (v, n) => Array.isArray(v) ? v : Array(n).fill(v);
 const STR_COLORS = ['#FF6B3D', '#2EE6A8', '#FFD23F', '#C77DFF', '#3DA5FF', '#FF5DA2', '#9BE15D', '#FF9F1C', '#00C2D1', '#F15BB5', '#B8F2E6', '#E4C1F9', '#F7B267', '#7BDFF2', '#E76F51', '#90BE6D'];
 function siteTemps(){ project.temps = project.temps || { tMin: 0, tMax: 40 }; return project.temps; }
-function defaultElec(a){ return { invId: null, nInv: 'auto', maxRatio: 1.3, dT: a.settings.mount === 'tilted' ? 25 : 30, nPer: 'auto' }; }
+function defaultElec(a){ return { invId: null, nInv: 'auto', maxRatio: 1.3, dT: a.settings.mount === 'tilted' ? 25 : 30, nPer: 'auto', wire: 'u' }; }
+const WIRE_METHODS = [['u', 'U-fold'], ['leap', 'Leapfrog'], ['daisy', 'Daisy chain']];
 
 // Module values at the design temperatures. βVmp ≈ γPmax − αIsc (Vmp coefficient is rarely on datasheets)
 function moduleAtTemps(p, tMin, tCellMax){
@@ -1934,7 +1938,7 @@ function allocGroup(G, mppts, nList){
   return dp.get(bt).pick.map(p => ({ ...mppts[p.mi], c: p.c, n: p.n }));
 }
 // U-folded physical strings for one group, in the order of `specs` (array of lengths)
-function buildStrings(a, idx, lengths, target){
+function buildStrings(a, idx, lengths, target, method = 'u'){
   const st = a.stats, P = makeProj(centroid(a.ring));
   const ang = st.ang != null ? st.ang : (90 - st.rowBearing) * D2R, c = Math.cos(ang), s = Math.sin(ang);
   const R = q => { const v = P.fwd(q); return [v[0] * c + v[1] * s, -v[0] * s + v[1] * c]; };
@@ -1948,7 +1952,13 @@ function buildStrings(a, idx, lengths, target){
   const fromRight = T[0] > midX;                     // string ends (open side of the U) face the DC box
   rows.forEach(r => r.list.sort((p, q) => fromRight ? q.x - p.x : p.x - q.x));
   if (Math.abs(T[1] - rows[0]?.y0) > Math.abs(T[1] - rows[rows.length - 1]?.y0)) rows.reverse();
-  const bands = []; for (let k = 0; k < rows.length; k += 2) bands.push({ A: rows[k].list, B: rows[k + 1] ? rows[k + 1].list : [], ia: 0, ib: 0 });
+  if (method === 'daisy'){   // straight chain along the rows (serpentine); the far end needs a return cable
+    const order = rows.flatMap((r, k) => k % 2 ? r.list.slice().reverse() : r.list); let pos = 0;
+    return lengths.map(n => { const m = order.slice(pos, pos + n).map(p => p.i); pos += n; return m; });
+  }
+  const bands = [];
+  if (method === 'leap') rows.forEach(r => bands.push({ A: r.list, B: [], ia: 0, ib: 0 }));
+  else for (let k = 0; k < rows.length; k += 2) bands.push({ A: rows[k].list, B: rows[k + 1] ? rows[k + 1].list : [], ia: 0, ib: 0 });
   bands.forEach(bd => bd.free = bd.A.length + bd.B.length);
   // best fit (longest strings first): each string goes into the band whose free space fits it most tightly
   const home = lengths.map(() => -1);
@@ -1962,21 +1972,29 @@ function buildStrings(a, idx, lengths, target){
     const segA = bd.A.slice(bd.ia, bd.ia + ka), segB = bd.B.slice(bd.ib, bd.ib + kb); bd.ia += ka; bd.ib += kb;
     return [...segA.map(p => p.i), ...segB.reverse().map(p => p.i)];
   };
+  const takeLeap = (bd, n) => {  // leapfrog in one row: out on every other module, back on the skipped ones
+    const seg = bd.A.slice(bd.ia, bd.ia + n); bd.ia += seg.length;
+    return [...seg.filter((_, k) => k % 2 === 0), ...seg.filter((_, k) => k % 2 === 1).reverse()].map(p => p.i);
+  };
+  const take = method === 'leap' ? takeLeap : takeU;
   const out = lengths.map(() => null);
   // place in band order (strings of one band next to each other, nearest the DC box first)
-  bands.forEach((bd, bi) => lengths.forEach((n, k) => { if (home[k] === bi) out[k] = takeU(bd, n); }));
+  bands.forEach((bd, bi) => lengths.forEach((n, k) => { if (home[k] === bi) out[k] = take(bd, n); }));
   // strings that did not fit in one band: use what is left, band after band
   lengths.forEach((n, k) => {
     if (out[k]) return;
     const mods = [];
-    for (const bd of bands){ if (mods.length >= n) break; const left = bd.A.length - bd.ia + bd.B.length - bd.ib; if (left) mods.push(...takeU(bd, Math.min(left, n - mods.length))); }
+    for (const bd of bands){ if (mods.length >= n) break; const left = bd.A.length - bd.ia + bd.B.length - bd.ib; if (left) mods.push(...take(bd, Math.min(left, n - mods.length))); }
     out[k] = mods;
   });
   return out;
 }
 // Jumper cables: consecutive modules in a string that are not neighbours (row change, table gap, walkway)
-function stringJumpers(a, mods){
-  const P = makeProj(centroid(a.ring)), st = a.stats, reach = Math.max(st.along || 1.2, st.depth || 1.2) + 0.35;
+function stringJumpers(a, mods, method){
+  const P = makeProj(centroid(a.ring)), st = a.stats;
+  // module leads (≈ 2 × 1.2 m) reach a skipped neighbour in portrait leapfrog; longer gaps need a jumper
+  const lead = method === 'leap' ? 2 * (st.along || 1.1) + 0.4 : 0;
+  const reach = Math.max(Math.max(st.along || 1.2, st.depth || 1.2) + 0.35, lead <= 2.9 ? lead : 0);
   const ctr = i => { const q = a.modules[i].map(P.fwd); return [(q[0][0] + q[2][0]) / 2, (q[0][1] + q[2][1]) / 2]; };
   const j = [];
   for (let k = 1; k < mods.length; k++){ const p = ctr(mods[k - 1]), q = ctr(mods[k]), d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d > reach) j.push(+(d - (st.along || 1.1) * 0.5).toFixed(2)); }
@@ -1994,6 +2012,7 @@ function minInverters(a){
 function designStrings(a, forceN){
   const e = a.elec, inv = invById(e?.invId), p = panelById(a.settings.panelId), T0 = siteTemps();
   if (!inv || !a.modules?.length) return null;
+  if (forceN == null && a.strings?.manual) return manualDesign(a);
   if (forceN == null && e.nInv === 'auto') return designStrings(a, minInverters(a));
   const tCell = T0.tMax + (Number(e.dT) || 0), T = moduleAtTemps(p, T0.tMin, tCell), lim = stringLimits(p, inv, T);
   const M = a.modules.length, kwp = M * p.pmax / 1000;
@@ -2041,15 +2060,59 @@ function designStrings(a, forceN){
     }
     picks.sort((x, y) => x.inv - y.inv || x.mppt - y.mppt);
     const specs = picks.flatMap(x => Array.from({ length: x.c }, () => ({ inv: x.inv, mppt: x.mppt, n: x.n, group: g.label })));
-    const phys = buildStrings(a, g.idx, specs.map(sp => sp.n), target);
+    const phys = buildStrings(a, g.idx, specs.map(sp => sp.n), target, e.wire || 'u');
     specs.forEach((sp, k) => { sp.mods = phys[k] || []; });
     strings = strings.concat(specs.filter(sp => sp.mods.length === sp.n));
   });
   strings.sort((x, y) => x.inv - y.inv || x.mppt - y.mppt);
-  const cnt = {}; strings.forEach((s, k) => { const key = s.inv + '-' + s.mppt; cnt[key] = (cnt[key] || 0) + 1; s.k = cnt[key]; s.color = STR_COLORS[k % STR_COLORS.length]; s.label = `I${s.inv + 1}.M${s.mppt + 1}.${s.k}`; s.jumpers = stringJumpers(a, s.mods); });
+  const cnt = {}; strings.forEach((s, k) => { const key = s.inv + '-' + s.mppt; cnt[key] = (cnt[key] || 0) + 1; s.k = cnt[key]; s.color = STR_COLORS[k % STR_COLORS.length]; s.label = `I${s.inv + 1}.M${s.mppt + 1}.${s.k}`; s.jumpers = stringJumpers(a, s.mods, e.wire); });
   const load = Array.from({ length: nInv }, () => perMppt.map(() => 0)); strings.forEach(s => load[s.inv][s.mppt]++);
   const used = strings.reduce((x, s) => x + s.n, 0), ns = strings.map(s => s.n);
   return { ...base, strings, n: ns.length ? Math.max(...ns) : 0, nLow: ns.length ? Math.min(...ns) : 0, unstrung: M - used, load, groups: groups.map((g, i) => ({ label: g.label, mods: g.idx.length, mppts: assign[i].length })) };
+}
+// ---- Manual strings ---------------------------------------------------
+function faceOf(a, mods){
+  if (a.settings.mount !== 'ew') return 'all';
+  const f = new Set(mods.map(i => (a.faces || [])[i] === 'B' ? 'B' : 'A'));
+  return f.size > 1 ? 'mixed faces' : (f.has('B') ? compass(a.stats.faceAz2 ?? 0) : compass(a.stats.faceAz ?? 0)) + ' face';
+}
+// Automatic MPPT assignment for strings without one: identical strings share an MPPT, otherwise a free MPPT
+// on the least loaded inverter (max PV power per inverter respected). Strings with `fixed` keep their MPPT.
+function assignMppts(list, nInv, perMppt, pmax, pdcMax){
+  const slots = []; for (let i = 0; i < nInv; i++) perMppt.forEach((cp, j) => { if (cp > 0) slots.push({ inv: i, mppt: j, cap: cp, c: 0, sig: null }); });
+  const kw = Array(nInv).fill(0), slotOf = (i, j) => slots.find(x => x.inv === i && x.mppt === j);
+  list.forEach(s => { s.sig = s.mods.length + '|' + s.group; const sl = s.inv >= 0 && slotOf(s.inv, s.mppt);
+    if (sl && sl.c < sl.cap && (!sl.sig || sl.sig === s.sig || s.fixed)){ sl.c++; sl.sig = sl.sig || s.sig; kw[s.inv] += s.mods.length * pmax / 1000; } else { s.inv = -1; s.mppt = -1; s.fixed = false; } });
+  const todo = list.filter(s => s.inv < 0), cnt = {}; todo.forEach(s => cnt[s.sig] = (cnt[s.sig] || 0) + 1);
+  todo.sort((x, y) => cnt[y.sig] - cnt[x.sig] || y.mods.length - x.mods.length).forEach(s => {
+    const P = s.mods.length * pmax / 1000, fits = sl => !pdcMax || kw[sl.inv] + P <= pdcMax + 1e-9;
+    let c = slots.filter(sl => sl.sig === s.sig && sl.c < sl.cap && fits(sl)).sort((x, y) => kw[x.inv] - kw[y.inv])[0];
+    if (!c) c = slots.filter(sl => !sl.c && fits(sl)).sort((x, y) => kw[x.inv] - kw[y.inv] || x.mppt - y.mppt)[0];
+    if (c){ c.c++; c.sig = s.sig; s.inv = c.inv; s.mppt = c.mppt; kw[c.inv] += P; }
+  });
+}
+function manualDesign(a){
+  const e = a.elec, inv = invById(e.invId), p = panelById(a.settings.panelId), T0 = siteTemps();
+  const tCell = T0.tMax + (Number(e.dT) || 0), T = moduleAtTemps(p, T0.tMin, tCell), lim = stringLimits(p, inv, T);
+  const M = a.modules.length, kwp = M * p.pmax / 1000;
+  const nInv = e.nInv === 'auto' ? Math.max(1, a.strings.nInv || 1) : Math.max(1, Math.round(+e.nInv));
+  const slots = arr(inv.strings, inv.mppt), iscL = arr(inv.isc, inv.mppt);
+  const perMppt = slots.map((sl, j) => Math.max(0, Math.min(sl, Math.floor(iscL[j] / T.iscHot + 1e-9))));
+  const list = (a.strings.list || []).filter(s => s.mods?.length).map(s => ({ mods: s.mods.filter(i => i < M), inv: s.inv ?? -1, mppt: s.mppt ?? -1, fixed: !!s.fixed, color: s.color }))
+    .filter(s => s.mods.length);
+  list.forEach(s => { s.group = faceOf(a, s.mods); if (s.inv >= nInv) s.inv = -1; });
+  assignMppts(list, nInv, perMppt, p.pmax, inv.pdcMax);
+  list.sort((x, y) => (x.inv < 0) - (y.inv < 0) || x.inv - y.inv || x.mppt - y.mppt);
+  const cnt = {}, used = new Set(list.map(s => s.color).filter(Boolean));
+  list.forEach((s, k) => { s.n = s.mods.length;
+    if (s.inv >= 0){ const key = s.inv + '-' + s.mppt; cnt[key] = (cnt[key] || 0) + 1; s.k = cnt[key]; s.label = `I${s.inv + 1}.M${s.mppt + 1}.${s.k}`; } else { s.k = 0; s.label = `S${k + 1} (no MPPT)`; }
+    if (!s.color){ s.color = STR_COLORS.find(c => !used.has(c)) || STR_COLORS[k % STR_COLORS.length]; used.add(s.color); }
+    s.jumpers = stringJumpers(a, s.mods, 'manual'); });
+  const ok = list.filter(s => s.inv >= 0), load = Array.from({ length: nInv }, () => perMppt.map(() => 0)); ok.forEach(s => load[s.inv][s.mppt]++);
+  const ns = list.map(s => s.n), inStr = list.reduce((x, s) => x + s.n, 0);
+  return { inv, p, T, lim, nInv, kwp, tCell, perMppt, cap: nInv * perMppt.reduce((x, y) => x + y, 0), M, maxRatio: e.maxRatio, manual: true,
+    strings: list, n: ns.length ? Math.max(...ns) : 0, nLow: ns.length ? Math.min(...ns) : 0, unstrung: M - inStr, unassigned: list.length - ok.length, load,
+    groups: [...new Set(list.map(s => s.group))].map(g => ({ label: g })) };
 }
 function elecChecks(d){
   const out = [], { inv, p, T, lim } = d, ok = (c, t) => out.push({ c, t });
@@ -2059,8 +2122,17 @@ function elecChecks(d){
   ok(nLo * T.vmpHot >= inv.vmpMin ? 'ok' : 'x', `Vmp at ${fmt(d.tCell, 0)} °C cell (${nLo} mod): ${fmt(nLo * T.vmpHot, 0)} V ≥ ${inv.vmpMin} V MPPT min`);
   ok(nHi * T.vmpCold <= inv.vmpMax ? 'ok' : 'w', `Vmp cold (${nHi} mod): ${fmt(nHi * T.vmpCold, 0)} V ≤ ${inv.vmpMax} V MPPT max`);
   ok(nLo * p.voc >= inv.vstart ? 'ok' : 'x', `Start-up (${nLo} mod): ${fmt(nLo * p.voc, 0)} V ≥ ${inv.vstart} V`);
+  if (d.manual){
+    const bad = d.strings.filter(s => s.n < lim.nMin || s.n > lim.nMax);
+    ok(bad.length ? 'x' : 'ok', bad.length ? `${bad.length} string(s) outside the valid length ${lim.nMin}–${lim.nMax}: ${bad.slice(0, 4).map(s => s.label + ' (' + s.n + ')').join(', ')}` : `Every string within ${lim.nMin}–${lim.nMax} modules`);
+    const mixed = d.strings.filter(s => s.group === 'mixed faces').length;
+    if (mixed) ok('x', `${mixed} string(s) mix East and West modules — split them by face`);
+    if (d.unassigned) ok('x', `${d.unassigned} string(s) without a free MPPT — add an inverter or shorten/merge strings`);
+    const over = (d.load || []).some(L => L.some((k, j) => k > d.perMppt[j]));
+    if (over) ok('x', 'More strings on an MPPT than its inputs / current limit allow');
+  }
   // mismatch: parallel strings on one MPPT identical
-  const mm = {}; d.strings.forEach(s => { const k = s.inv + '-' + s.mppt; (mm[k] = mm[k] || new Set()).add(s.n + '|' + s.group); });
+  const mm = {}; d.strings.filter(s => s.inv >= 0).forEach(s => { const k = s.inv + '-' + s.mppt; (mm[k] = mm[k] || new Set()).add(s.n + '|' + s.group); });
   const bad = Object.values(mm).filter(x => x.size > 1).length;
   ok(bad ? 'x' : 'ok', bad ? `${bad} MPPT(s) mix different strings in parallel` : `Parallel strings identical on every MPPT (length ${rng}, same face)`);
   const imaxL = arr(inv.imax, inv.mppt), iscL = arr(inv.isc, inv.mppt);
@@ -2068,7 +2140,7 @@ function elecChecks(d){
   (d.load || []).forEach(L => L.forEach((k, j) => { if (!k) return; const i1 = k * T.imp, i2 = k * T.iscHot; if (i1 > imaxL[j] + 1e-9) clip = true; if (i2 > iscL[j] + 1e-9) over = true; worstI = Math.max(worstI, i1 / imaxL[j]); worstIsc = Math.max(worstIsc, i2 / iscL[j]); }));
   ok(over ? 'x' : 'ok', `MPPT short-circuit current ≤ limit (worst ${fmt(worstIsc * 100, 0)} %)`);
   ok(clip ? 'w' : 'ok', clip ? `Imp above MPPT max input current on some MPPTs — current clipping` : `MPPT operating current OK (worst ${fmt(worstI * 100, 0)} %)`);
-  const kwOf = i => d.strings.filter(s => i == null || s.inv === i).reduce((x, s) => x + s.n, 0) * p.pmax / 1000;
+  const kwOf = i => d.strings.filter(s => s.inv >= 0 && (i == null || s.inv === i)).reduce((x, s) => x + s.n, 0) * p.pmax / 1000;
   const kwpUsed = kwOf(null), ratio = kwpUsed / (d.nInv * inv.pac);
   const perInv = Array.from({ length: d.nInv }, (_, i) => kwOf(i)), hi = Math.max(...perInv), lo = Math.min(...perInv);
   const maxR = Number(d.maxRatio) || 1.3;
@@ -2082,14 +2154,16 @@ function elecChecks(d){
 }
 function runStrings(a){
   const d = designStrings(a);
-  a.strings = d && d.strings.length ? { n: d.n, nInv: d.nInv, list: d.strings.map(s => ({ inv: s.inv, mppt: s.mppt, k: s.k, n: s.n, group: s.group, label: s.label, color: s.color, mods: s.mods, jumpers: s.jumpers })) } : null;
+  const keep = s => ({ inv: s.inv, mppt: s.mppt, k: s.k, n: s.n, group: s.group, label: s.label, color: s.color, mods: s.mods, jumpers: s.jumpers, fixed: !!s.fixed });
+  a.strings = d && d.manual ? { manual: true, n: d.n, nInv: d.nInv, list: d.strings.map(keep) }
+    : d && d.strings.length ? { n: d.n, nInv: d.nInv, list: d.strings.map(keep) } : null;
   markDirty(); renderAll(); return d;
 }
 // String labels on the map
 let strMarkers = [];
 function renderStringLabels(){
   strMarkers.forEach(m => m.remove()); strMarkers = [];
-  if (!project || mode !== 'idle' || viewCheck || !map || map.getZoom() < 18.3) return;
+  if (!project || (mode !== 'idle' && mode !== 'str') || viewCheck || !map || map.getZoom() < 18.3) return;
   project.areas.forEach(a => (a.strings?.list || []).forEach(s => {
     const ms = s.mods.map(i => a.modules[i]).filter(Boolean); if (!ms.length) return;
     const m = ms[Math.floor(ms.length / 2)], c = centroid(m);
@@ -2098,6 +2172,87 @@ function renderStringLabels(){
   }));
 }
 
+// ---- Manual string editor on the map ---------------------------------------
+const se = { id: null, cur: [], hist: [], tpl: null };
+function toManual(a){
+  if (a.strings?.manual) return;
+  const d = designStrings(a);
+  a.strings = { manual: true, nInv: d ? d.nInv : 1, list: (a.strings?.list || []).map(s => ({ mods: s.mods.slice(), inv: s.inv, mppt: s.mppt, fixed: false, color: s.color })) };
+}
+function startStrEdit(id){
+  const a = areaById(id); if (!a?.modules?.length || !invById(a.elec?.invId)) return toast('Choose the inverter first');
+  exitSun(true); exitDraw(true); closeSheet();
+  toManual(a); runStrings(a);
+  se.id = id; se.cur = []; se.hist = []; se.tpl = null;
+  mode = 'str'; selectedAreaId = id;
+  $('#fabs').style.display = 'none'; $('#editBar').style.display = 'block'; $('#editBar').style.borderColor = 'rgba(255,210,63,.8)';
+  seBar(); renderAll(); renderCables(); renderStringLabels();
+  toast('Tap modules in wiring order (+ end first) · End string when done');
+}
+function seBar(){
+  const a = areaById(se.id), d = designStrings(a), lim = d?.lim, n = se.cur.length;
+  const okLen = lim && n >= lim.nMin && n <= lim.nMax;
+  $('#editHint').innerHTML = n ? `New string: <b style="color:${okLen ? 'var(--ok)' : 'var(--sun)'}">${n}</b> module(s) · valid ${lim ? lim.nMin + '–' + lim.nMax : '—'}` : 'Tap modules in wiring order · a module already in a string moves to the new one';
+  $('#editStat').textContent = `${a.strings?.list?.length || 0} strings · ${d ? d.unstrung : 0} free`;
+  $('#editBtns').innerHTML = `<button id="sUndo" ${se.hist.length ? '' : 'disabled'}>Undo</button><button id="sRep" ${se.tpl ? '' : 'disabled'}>⧉ Repeat</button><button id="sEnd" ${n ? '' : 'disabled'}>End string</button><button class="go" id="sDone">Done</button>`;
+  $('#sUndo').onclick = () => { const h = se.hist.pop(); if (!h) return; a.strings.list = h.list; se.cur = h.cur; runStrings(a); seBar(); renderCables(); renderStringLabels(); };
+  $('#sEnd').onclick = () => seEnd(a);
+  $('#sRep').onclick = () => seRepeat(a);
+  $('#sDone').onclick = () => exitStrEdit();
+}
+function seSnap(a){ se.hist.push({ list: JSON.parse(JSON.stringify(a.strings.list)), cur: se.cur.slice() }); if (se.hist.length > 60) se.hist.shift(); }
+function seClick(e){
+  const a = areaById(se.id); if (!a) return;
+  const i = a.modules.findIndex(m => pip([e.lngLat.lng, e.lngLat.lat], m));
+  if (i < 0) return;
+  const at = se.cur.indexOf(i);
+  if (at >= 0){ if (at === se.cur.length - 1){ seSnap(a); se.cur.pop(); } else return toast('Already in this string — tap its last module to remove it'); }
+  else {
+    seSnap(a);
+    a.strings.list.forEach(s => { const k = s.mods.indexOf(i); if (k >= 0){ s.mods.splice(k, 1); s.fixed = false; } });
+    a.strings.list = a.strings.list.filter(s => s.mods.length);
+    se.cur.push(i);
+  }
+  runStrings(a); seBar(); renderCables(); renderStringLabels();
+}
+function seEnd(a){
+  if (!se.cur.length) return;
+  seSnap(a);
+  a.strings.list.push({ mods: se.cur.slice(), inv: -1, mppt: -1, fixed: false });
+  se.tpl = se.cur.slice(); se.cur = [];
+  runStrings(a); seBar(); renderCables(); renderStringLabels();
+}
+// Repeat the last string's shape on the free modules (same offsets in the row frame, mirrored if needed)
+function seRepeat(a){
+  const tpl = se.tpl; if (!tpl?.length) return;
+  const st = a.stats, P = makeProj(centroid(a.ring)), ang = st.ang != null ? st.ang : (90 - st.rowBearing) * D2R, c = Math.cos(ang), s = Math.sin(ang);
+  const ctr = i => { const q = a.modules[i].map(P.fwd), x = (q[0][0] + q[2][0]) / 2, y = (q[0][1] + q[2][1]) / 2; return [x * c + y * s, -x * s + y * c]; };
+  const C = a.modules.map((_, i) => ctr(i)), tol = 0.35 * Math.min(st.along || 1, st.depth || 1);
+  const off = tpl.map(i => [C[i][0] - C[tpl[0]][0], C[i][1] - C[tpl[0]][1]]);
+  const taken = new Set(a.strings.list.flatMap(x => x.mods)); se.cur.forEach(i => taken.add(i));
+  const findAt = (x, y) => { let b = -1, bd = tol; C.forEach((q, i) => { if (taken.has(i)) return; const d = Math.hypot(q[0] - x, q[1] - y); if (d < bd){ bd = d; b = i; } }); return b; };
+  seSnap(a);
+  let made = 0;
+  for (const start of serpentine(a)){
+    if (taken.has(start)) continue;
+    for (const sx of [1, -1]){
+      const got = []; let okAll = true;
+      for (const o of off){ const k = findAt(C[start][0] + sx * o[0], C[start][1] + o[1]); if (k < 0 || got.includes(k)){ okAll = false; break; } got.push(k); }
+      if (okAll){ got.forEach(k => taken.add(k)); a.strings.list.push({ mods: got, inv: -1, mppt: -1, fixed: false }); made++; break; }
+    }
+  }
+  if (!made){ se.hist.pop(); return toast('No free space with the same shape'); }
+  runStrings(a); seBar(); renderCables(); renderStringLabels();
+  toast(`${made} string(s) added with the same pattern`);
+}
+function exitStrEdit(silent){
+  if (mode !== 'str') return;
+  const a = areaById(se.id);
+  if (a && se.cur.length){ a.strings.list.push({ mods: se.cur.slice(), inv: -1, mppt: -1, fixed: false }); se.cur = []; runStrings(a); }
+  mode = 'idle'; $('#editBar').style.display = 'none'; $('#fabs').style.display = 'flex';
+  if (silent) return;
+  renderAll(); openElec(se.id);
+}
 function openElec(id){
   const a = areaById(id || selectedAreaId) || project.areas.find(x => x.modules?.length);
   if (!a || !a.modules?.length) return toast('Distribute panels on a roof area first');
@@ -2145,8 +2300,11 @@ function openElec(id){
     <div class="note">CSV columns: manufacturer, model, pac (kW), pdcMax (kWp), vmax, vmpMin, vmpMax, vstart, mppt, strings, imax, isc — per-MPPT values as "26+13".</div>
     <div class="grid2" style="margin-top:12px">
       <div><div class="inpLbl">Inverters (empty = minimum needed)</div>${num('nInv', e.nInv === 'auto' ? '' : e.nInv, 'pcs', d ? 'min ' + d.nInv : '—')}</div>
-      <div><div class="inpLbl">Modules per string (empty = auto)</div>${num('nPer', e.nPer === 'auto' ? '' : e.nPer, 'pcs', d && d.n ? 'auto ' + d.n : 'auto')}</div>
+      <div><div class="inpLbl">Modules per string (empty = auto)</div>${a.strings?.manual ? `<div class="inp"><input disabled value="manual"><span>pcs</span></div>` : num('nPer', e.nPer === 'auto' ? '' : e.nPer, 'pcs', d && d.n ? 'auto ' + d.n : 'auto')}</div>
     </div>
+    ${e.invId ? `<span class="lbl2">Wiring method ${a.strings?.manual ? '(manual strings)' : ''}</span>${seg('wire', WIRE_METHODS, a.strings?.manual ? '' : (e.wire || 'u'))}
+    <div class="note">U-fold: out along one row, back along the next — both ends at the DC box side, no return cable. Leapfrog: every other module out, the skipped ones back — single row, ends together (portrait leads reach; landscape needs jumpers). Daisy chain: straight along the row — simplest, but the far end needs a return cable (counted in step 10).</div>
+    <div class="rowBtns"><button class="sbtn" id="strEdit">✎ Draw / edit strings on the map</button>${a.strings?.manual ? `<button class="sbtn" id="strReassign">⇄ Re-assign MPPTs</button><button class="sbtn" id="strAuto">↻ Back to automatic</button>` : ''}</div>` : ''}
     ${d ? `
     <div class="stats">
       <div class="stat"><b>${d.lim.nMin}–${d.lim.nMax}</b><small>valid modules / string</small></div>
@@ -2157,6 +2315,9 @@ function openElec(id){
     <div>${chk.map(x => `<div style="display:flex;gap:10px;font-size:13px;padding:6px 0;border-bottom:1px solid var(--line)"><span style="width:14px">${icon(x.c)}</span><span>${x.t}</span></div>`).join('')}</div>
     <h4>④ String plan</h4>
     ${perInv || '<div class="note">No strings.</div>'}
+    ${a.strings?.manual && d.strings.length ? `<h4>Manual strings</h4>${d.strings.map((x, k) => `<div class="edgeRow" style="grid-template-columns:14px 1fr 108px 34px"><b style="color:${x.color}">■</b><div>${esc(x.label)}<small>${x.n} modules · ${esc(x.group)}${x.fixed ? ' · MPPT fixed' : ''}</small></div>
+      <select data-smp="${k}" style="height:34px;border-radius:10px;background:rgba(255,255,255,.08);color:var(--txt);border:1px solid var(--line)"><option value="-1">auto</option>${[...Array(d.nInv).keys()].flatMap(i => d.perMppt.map((cp, j) => cp ? `<option value="${i}-${j}" ${x.fixed && x.inv === i && x.mppt === j ? 'selected' : ''}>I${i + 1}.M${j + 1}</option>` : '')).join('')}</select>
+      <button class="sbtn" data-sdel="${k}" style="height:34px;justify-content:center">🗑</button></div>`).join('')}` : ''}
     <div class="note">Rules: parallel strings on one MPPT are identical (length and face); different MPPTs may differ to use every module. Strings are folded in a U so both ends finish on the same side, facing the DC box (step 10). Colours and wiring paths match the map; I1.M2.1 = inverter 1, MPPT 2, string 1.</div>` : ''}
 
     ${navFooter(9)}`;
@@ -2175,6 +2336,13 @@ function openElec(id){
     redo();
   });
   $('#importInv').onclick = () => { $('#fileIn').dataset.kind = 'inv'; $('#fileIn').click(); };
+  sh.querySelectorAll('[data-seg="wire"] button').forEach(b => b.onclick = () => { e.wire = b.dataset.v; if (a.strings?.manual){ if (!confirm('Replace the manual strings with an automatic layout?')) return openElec(a.id); a.strings = null; } redo(); });
+  if ($('#strEdit')) $('#strEdit').onclick = () => startStrEdit(a.id);
+  if ($('#strAuto')) $('#strAuto').onclick = () => { if (!confirm('Discard the manual strings and go back to the automatic layout?')) return; a.strings = null; redo(); };
+  if ($('#strReassign')) $('#strReassign').onclick = () => { a.strings.list.forEach(x => { if (!x.fixed){ x.inv = -1; x.mppt = -1; } }); redo(); };
+  sh.querySelectorAll('[data-smp]').forEach(sel => sel.onchange = () => { const x = a.strings.list[+sel.dataset.smp]; if (!x) return;
+    if (sel.value === '-1'){ x.fixed = false; x.inv = -1; x.mppt = -1; } else { const [i, j] = sel.value.split('-').map(Number); x.inv = i; x.mppt = j; x.fixed = true; } redo(); });
+  sh.querySelectorAll('[data-sdel]').forEach(b => b.onclick = () => { a.strings.list.splice(+b.dataset.sdel, 1); redo(); });
 }
 function normInverter(r){
   const o = {}; Object.keys(r).forEach(k => o[k.toLowerCase().replace(/[^a-z]/g, '')] = r[k]);
@@ -2227,7 +2395,7 @@ function calcCabling(a){
   const route = Q => ({ len: Math.abs(Q[0] - T[0]) + Math.abs(Q[1] - T[1]), path: [fromR(Q), fromR([T[0], Q[1]]), fromR(T)] });
   const slack = Math.max(0, +K.slack || 0), ci = Math.max(0, +K.ciLen || 0), through = K.box !== 'combine';
   const VD = (L, I, S, V) => L * I * RHO_DC / S / V * 100;
-  const strings = a.strings.list.map(s => {
+  const strings = a.strings.list.filter(s => s.inv >= 0).map(s => {
     const ms = s.mods.map(i => a.modules[i]).filter(Boolean); if (!ms.length) return null;
     const A = route(ctr(ms[0])), B = route(ctr(ms[ms.length - 1]));
     const lp = A.len + slack / 2, ln = B.len + slack / 2, jl = (s.jumpers || []).reduce((x, y) => x + y, 0);
@@ -2272,7 +2440,8 @@ function calcCabling(a){
 let viewCab = false;
 function renderCables(){
   if (!mapReady) return;
-  const f = [], showChain = viewCab || (curStep === 'elec' && $('#sheet').classList.contains('open'));
+  const f = [], showChain = viewCab || mode === 'str' || (curStep === 'elec' && $('#sheet').classList.contains('open'));
+  if (mode === 'str' && project){ const a = areaById(se.id); if (a && se.cur.length > 1) f.push({ type: 'Feature', properties: { c: '#FFD23F', k: 2 }, geometry: { type: 'LineString', coordinates: se.cur.map(i => centroid(a.modules[i])) } }); }
   if ((viewCab || showChain) && project) project.areas.forEach(a => {
     if (showChain) (a.strings?.list || []).forEach(s => { const ch = s.mods.map(i => a.modules[i]).filter(Boolean).map(centroid); if (ch.length > 1) f.push({ type: 'Feature', properties: { c: '#FFFFFF', k: 2 }, geometry: { type: 'LineString', coordinates: ch } }); });
     if (viewCab){ const c = calcCabling(a); if (!c) return; c.strings.forEach(s => s.paths.forEach((pth, k) => f.push({ type: 'Feature', properties: { c: s.color, k }, geometry: { type: 'LineString', coordinates: pth } }))); }
@@ -3186,6 +3355,7 @@ $('#btnBack').onclick = async () => {
   if (mode === 'draw') return exitDraw();
   if (mode === 'sun') return exitSun();
   if (mode === 'edit' || mode === 'mods') return exitEdit();
+  if (mode === 'str') return exitStrEdit();
   if (mode === 'place'){ mode = 'idle'; $('#fabs').style.display = 'flex'; return openCabling(placeFor); }
   if (dirty && (project.location || project.areas.length)){
     const r = await modal({ title: 'Leave project?', text: project.name ? 'Save changes before leaving?' : 'This project is not saved yet.', ok: project.name ? 'Save & leave' : 'Leave without saving', cancel: 'Stay' });
