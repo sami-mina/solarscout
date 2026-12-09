@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.6 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.7 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -2438,6 +2438,15 @@ function calcCabling(a){
   const nJ = strings.reduce((x, s) => x + (s.jumpers?.length || 0), 0);
   return { inv, p, strings, worst, Suni, through, ci, mppts, spd, vocMax, amb, kt, Iac, In, Lac, Sac, vdac, acFail, nInv, fuses: mppts.some(m => m.fuse), dcBySec, nJ, acTotal: Lac * nInv, T: fromR(T) };
 }
+// DC/AC cabling bill of materials (lines with <b> markup)
+function bomRows(r){
+  const nIn = r.strings.length, nOut = r.through ? r.strings.length : r.mppts.length;
+  return [...Object.entries(r.dcBySec).map(([sec, L]) => `H1Z2Z2-K 1×${sec} mm² (red + black): <b>${fmt(L * 1.05, 0)} m</b>`),
+    r.nJ ? `of which jumper cables: <b>${r.nJ}</b> (${fmt(r.strings.reduce((x, s) => x + s.jl, 0), 1)} m)` : null,
+    `MC4 pairs: <b>${nIn * 2 + r.nJ * 2 + (r.through ? nIn * 2 : r.mppts.length * 2)}</b> (string ends, jumpers, box outputs)`,
+    `DC box: ${nIn} string input(s), ${nOut} output pair(s) · ${r.mppts.length} DC switch(es) · DC SPD Type 2, U<sub>cpv</sub> ≥ <b>${r.spd} V</b> × ${r.mppts.length}${r.fuses ? ` · gPV fuses ${r.mppts.filter(m => m.fuse).reduce((x, m) => x + m.c * 2, 0)}` : ' · no string fuses (≤ 2 strings per MPPT)'}`,
+    `Cu XLPE ${r.Sac >= 16 ? '4' : '5'}×${r.Sac} mm²${r.Sac >= 16 ? ' + PE' : ''}: <b>${fmt(r.acTotal * 1.05, 0)} m</b> (${r.nInv} × ${fmt(r.Lac, 0)} m) · AC breaker ${r.In} A 4P × <b>${r.nInv}</b>`].filter(Boolean);
+}
 let viewCab = false;
 function renderCables(){
   if (!mapReady) return;
@@ -2465,11 +2474,7 @@ function openCabling(id){
   const dcRows = r.strings.map(s => `<div class="edgeRow" style="grid-template-columns:70px 1fr 64px"><div class="e" style="color:${s.color}">${s.label}</div><div>${fmt(s.lp, 0)} + ${fmt(s.ln, 0)} m${s.jl ? ` + jumpers ${fmt(s.jl, 1)} m` : ''}${r.through && r.ci ? ` + box→inv ${fmt(2 * r.ci, 0)} m` : ''}<small>${s.n} mod · ΔV ${fmt(s.vd, 2)} %${s === r.worst ? ' · <b style="color:var(--sun)">farthest</b>' : ''}${s.fail ? ' · over limit' : ''}</small></div><div style="text-align:right;font-weight:800;color:${s.fail ? 'var(--danger)' : 'var(--txt)'}">${s.S} mm²</div></div>`).join('');
   const boxRows = r.mppts.map(m => `<div class="edgeRow" style="grid-template-columns:70px 1fr"><div class="e">I${m.inv + 1}.M${m.mppt + 1}</div><div>${m.c} × ${m.n} mod · DC switch <b>${m.sw} A</b>${m.fuse ? ` · gPV fuses <b>${m.fuse} A</b> × ${m.c * 2}` : ''}${!r.through ? ` · out ${m.Sc} mm² (ΔV ${fmt(m.vdc, 2)} %)` : ''}<small>switch ≥ 1.25 × Isc × ${m.c} = ${fmt(1.25 * r.p.isc * m.c, 1)} A · rated ≥ ${fmt(r.vocMax, 0)} V DC</small></div></div>`).join('');
   const nIn = r.strings.length, nOut = r.through ? r.strings.length : r.mppts.length;
-  const bom = [...Object.entries(r.dcBySec).map(([sec, L]) => `H1Z2Z2-K 1×${sec} mm² (red + black): <b>${fmt(L * 1.05, 0)} m</b>`),
-    r.nJ ? `of which jumper cables: <b>${r.nJ}</b> (${fmt(r.strings.reduce((x, s) => x + s.jl, 0), 1)} m)` : null,
-    `MC4 pairs: <b>${nIn * 2 + r.nJ * 2 + (r.through ? nIn * 2 : r.mppts.length * 2)}</b> (string ends, jumpers, box outputs)`,
-    `DC box: ${nIn} string input(s), ${nOut} output pair(s) · ${r.mppts.length} DC switch(es) · DC SPD Type 2, U<sub>cpv</sub> ≥ <b>${r.spd} V</b> × ${r.mppts.length}${r.fuses ? ` · gPV fuses ${r.mppts.filter(m => m.fuse).reduce((x, m) => x + m.c * 2, 0)}` : ' · no string fuses (≤ 2 strings per MPPT)'}`,
-    `Cu XLPE ${r.Sac >= 16 ? '4' : '5'}×${r.Sac} mm²${r.Sac >= 16 ? ' + PE' : ''}: <b>${fmt(r.acTotal * 1.05, 0)} m</b> (${r.nInv} × ${fmt(r.Lac, 0)} m) · AC breaker ${r.In} A 4P × <b>${r.nInv}</b>`].filter(Boolean);
+  const bom = bomRows(r);
   const sh = $('#sheet');
   sh.innerHTML = `
     <div class="handle" id="sheetHandle"></div>
@@ -2770,10 +2775,11 @@ function openResults(){
       <div class="stat" style="grid-column:span 3"><b style="font-size:14px">CAPEX $${fmt(fc.capex, 0)} · ${fc.N}-year net savings $${fmt(fc.total - fc.capex, 0)}</b><small>first-year savings $${fmt(fc.flows[0].cf, 0)} · cumulative cash flow below</small></div>
     </div>${cumSVG(fc.flows, fc.capex)}` : `<div class="note">Enter the energy value and the cost to see payback, LCOE and NPV.</div>`}
     <h4>④ Export</h4>
+    <button class="btn-primary go-btn" id="xPdf" style="margin-top:6px">📄 Client report (PDF)</button>
     <div class="rowBtns" style="flex-wrap:wrap"><button class="sbtn" id="xDxf">📐 Drawing (DXF)</button><button class="sbtn" id="xPvs">⤓ PVsyst summary (CSV)</button><button class="sbtn" id="xMods">⤓ Modules (CSV)</button></div>
     <div class="note">DXF: AutoCAD R12, metres, north = +Y, layers ROOF / OBSTACLES / MODULES / STRINGS / CABLES / DCBOX / TEXT. PVsyst summary: one row per orientation with tilt, PVsyst azimuth, pitch, band width, strings and losses, ready to copy into the PVsyst system and shading dialogs.</div>
     ${navFooter(11)}`);
-  $('#xDxf').onclick = exportDXF; $('#xPvs').onclick = exportPVsyst; $('#xMods').onclick = exportModulesCsv;
+  $('#xPdf').onclick = exportReport; $('#xDxf').onclick = exportDXF; $('#xPvs').onclick = exportPVsyst; $('#xMods').onclick = exportModulesCsv;
   $('#nrelKey').onchange = e => { LS.set(K_NREL, e.target.value.trim()); toast('Key saved on this device'); };
   sh.querySelectorAll('[data-seg="dataset"] button').forEach(b => b.onclick = () => { R.dataset = b.dataset.v; markDirty(); openResults(); });
   sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const k = i.dataset.num, v = i.value.trim().replace(',', '.'), x = +v;
@@ -2902,6 +2908,179 @@ function openScenarios(id){
   };
   if (scenRes && scenRes.id === a.id && scenRes.sig === sigOf(a) + JSON.stringify(a.settings) + JSON.stringify(project.obstacles.length)) return draw(scenRes.res, true);
   runScenarios(a, (res, done) => { if (done) scenRes = { id: a.id, sig: sigOf(a) + JSON.stringify(a.settings) + JSON.stringify(project.obstacles.length), res }; draw(res, done); });
+}
+// ---- Client PDF report (jsPDF loaded on demand from cdnjs) ------------------------------
+const JSPDF_URL = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.2/jspdf.umd.min.js';
+function loadScript(src){ return new Promise((ok, ko) => { if ([...document.scripts].some(s => s.src === src || s.dataset.src === src)) return ok(); const s = document.createElement('script'); s.src = src; s.dataset.src = src; s.onload = ok; s.onerror = () => ko(new Error('could not load ' + src + ' (offline?)')); document.head.appendChild(s); }); }
+// Standard PDF fonts are Latin-1 only
+const pdfTxt = t => String(t ?? '').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/[≤]/g, '<=').replace(/[≥]/g, '>=').replace(/[−–—]/g, '-').replace(/ΔV/g, 'dV').replace(/Δ/g, 'd')
+  .replace(/₂/g, '2').replace(/[✓✔]/g, 'OK').replace(/[✗✕]/g, 'X').replace(/→/g, '->').replace(/[★☀⚖⇄↻⤓↗✎📐📈⊞■]/g, '').replace(/[“”]/g, '"').replace(/[‘’]/g, "'").replace(/ /g, ' ').replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/g, '');
+const hexRGB = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+const lighten = (h, k) => hexRGB(h).map(v => Math.round(v + (255 - v) * k));
+async function exportReport(){
+  if (!project.areas.some(a => a.modules?.length)) return toast('Distribute panels first');
+  toast('Preparing the PDF…');
+  try { await loadScript(JSPDF_URL); } catch(e){ return toast('PDF library could not be loaded — check the connection'); }
+  const doc = buildReport(new window.jspdf.jsPDF({ unit: 'mm', format: 'a4' }));
+  doc.save(`solarscout-${slug(project.name || 'project')}-report.pdf`);
+}
+function buildReport(doc){
+  const W = 210, M = 14, CW = W - 2 * M, ACC = [255, 138, 61], INK = [27, 31, 51], MUT = [107, 114, 128], LINE = [225, 228, 236];
+  let y = M, page = 1;
+  const areas = project.areas.filter(a => a.modules?.length), T = yieldTotals(), F = project.fin || {}, fc = T.annual ? finCalc(T) : null;
+  const title = project.name || project.location?.label?.split(',')[0] || 'PV project', today = new Date().toISOString().slice(0, 10);
+  const font = (sz, st = 'normal', col = INK) => { doc.setFont('helvetica', st); doc.setFontSize(sz); doc.setTextColor(...col); };
+  const footer = () => { font(8, 'normal', MUT); doc.text(pdfTxt(`${title} · PV design report · ${today}`), M, 290); doc.text(`SolarScout · page ${page}`, W - M, 290, { align: 'right' }); };
+  const newPage = () => { footer(); doc.addPage(); page++; y = M; };
+  const ensure = h => { if (y + h > 282) newPage(); };
+  const H1 = t => { ensure(16); font(15, 'bold'); doc.text(pdfTxt(t), M, y + 6); doc.setDrawColor(...ACC); doc.setLineWidth(0.8); doc.line(M, y + 8.5, M + 18, y + 8.5); y += 14; };
+  const H2 = t => { ensure(26); font(10.5, 'bold', ACC); doc.text(pdfTxt(t).toUpperCase(), M, y + 4); y += 7; };
+  const para = (t, sz = 8.5, col = MUT) => { font(sz, 'normal', col); const ls = doc.splitTextToSize(pdfTxt(t), CW); ensure(ls.length * sz * 0.42 + 2); doc.text(ls, M, y + 3); y += ls.length * sz * 0.42 + 2.5; };
+  const table = (cols, rows, opt = {}) => {
+    const ws = cols.map(c => c.w), tot = ws.reduce((a, b) => a + b, 0), sc = CW / tot, X = []; let xx = M; ws.forEach(w => { X.push(xx); xx += w * sc; });
+    const rh = opt.rh || 5.6, head = () => { ensure(rh + 1); doc.setFillColor(243, 244, 248); doc.rect(M, y, CW, rh, 'F'); font(7.5, 'bold', MUT); cols.forEach((c, i) => doc.text(pdfTxt(c.t), c.r ? X[i] + ws[i] * sc - 1.5 : X[i] + 1.5, y + rh - 1.8, { align: c.r ? 'right' : 'left' })); y += rh; };
+    head();
+    rows.forEach(r => { const cells = r.map((v, i) => doc.splitTextToSize(pdfTxt(v), ws[i] * sc - 3)), h = Math.max(rh, Math.max(...cells.map(c => c.length)) * 3.4 + 2.2);
+      if (y + h > 282){ newPage(); head(); }
+      font(8, opt.bold?.(r) ? 'bold' : 'normal', INK); cells.forEach((c, i) => doc.text(c, cols[i].r ? X[i] + ws[i] * sc - 1.5 : X[i] + 1.5, y + 3.9, { align: cols[i].r ? 'right' : 'left' }));
+      doc.setDrawColor(...LINE); doc.setLineWidth(0.2); doc.line(M, y + h, M + CW, y + h); y += h; });
+    y += 3;
+  };
+  const kpis = list => { const n = list.length, w = (CW - (n - 1) * 3) / n; ensure(19);
+    list.forEach(([v, l], i) => { const x = M + i * (w + 3); doc.setFillColor(248, 246, 242); doc.roundedRect(x, y, w, 17, 2, 2, 'F'); font(12.5, 'bold'); doc.text(pdfTxt(v), x + w / 2, y + 8, { align: 'center' }); font(7, 'normal', MUT); doc.text(pdfTxt(l), x + w / 2, y + 13.2, { align: 'center' }); });
+    y += 21; };
+  const poly = (pts, style) => { if (pts.length < 2) return; doc.lines(pts.slice(1).map((p, i) => [p[0] - pts[i][0], p[1] - pts[i][1]]), pts[0][0], pts[0][1], [1, 1], style, true); };
+  // ---------- page 1: cover ----------
+  doc.setFillColor(...INK); doc.rect(0, 0, W, 46, 'F');
+  font(9, 'bold', ACC); doc.text('SOLAR PV DESIGN REPORT', M, 15);
+  font(21, 'bold', [255, 255, 255]); doc.text(doc.splitTextToSize(pdfTxt(title), CW)[0], M, 27);
+  font(9, 'normal', [200, 205, 225]);
+  const loc = project.location; doc.text(pdfTxt(`${loc?.label ? loc.label.slice(0, 90) + ' · ' : ''}${centroid(areas[0].ring)[1].toFixed(5)}, ${centroid(areas[0].ring)[0].toFixed(5)} · ${today}`), M, 36);
+  y = 54;
+  const kwp = areas.reduce((x, a) => x + a.stats.kwp, 0), nMod = areas.reduce((x, a) => x + a.modules.length, 0);
+  kpis([[fmt(kwp, 2) + ' kWp', `${nMod} modules`], [T.annual ? fmt(T.annual / 1000, 1) + ' MWh' : '-', 'energy / year'], [T.annual ? fmt(T.spec, 0) : '-', 'kWh/kWp/yr'], [fc?.ok && fc.payback != null ? fmt(fc.payback, 1) + ' yr' : '-', 'simple payback']]);
+  drawLayoutPDF(doc, M, y, CW, 120, { font, MUT, INK, ACC }); y += 124;
+  H2('Summary');
+  table([{ t: 'Area', w: 26 }, { t: 'Mounting', w: 34 }, { t: 'Module', w: 40 }, { t: 'Count', w: 13, r: 1 }, { t: 'kWp', w: 15, r: 1 }, { t: 'Inverter', w: 40 }, { t: 'DC/AC', w: 14, r: 1 }],
+    areas.map(a => { const s = a.settings, st = a.stats, p = panelById(s.panelId), inv = a.elec && invById(a.elec.invId), nI = a.strings?.nInv;
+      return [a.name, mountTxt(a), `${p.manufacturer} ${p.model} ${p.pmax} W`, st.count, fmt(st.kwp, 2), inv ? `${nI || '?'} x ${inv.manufacturer} ${inv.model}` : '-', inv && nI ? fmt(st.kwp / (nI * inv.pac), 2) : '-']; }));
+  // ---------- design ----------
+  newPage(); H1('Site and design');
+  const T0 = siteTemps(), R = project.shade || DEFAULT_RULE;
+  table([{ t: 'Parameter', w: 50 }, { t: 'Value', w: 130 }], [
+    ['Location', `${centroid(areas[0].ring)[1].toFixed(5)}, ${centroid(areas[0].ring)[0].toFixed(5)}${loc?.label ? ' - ' + loc.label : ''}`],
+    ['Design temperatures', `record low ${T0.tMin} °C (Voc) · design high ${T0.tMax} °C (Vmp)`],
+    ['Shading rule for the layout', ruleLabel(R)],
+    ['Obstacles', `${(project.obstacles || []).length}: ${(project.obstacles || []).map(o => `${obsType(o.type).n} ${(+o.height || 0).toFixed(1)} m`).join(', ') || 'none'}`]]);
+  areas.forEach(a => { const s = a.settings, st = a.stats, p = panelById(s.panelId);
+    H2(a.name);
+    table([{ t: 'Item', w: 50 }, { t: 'Value', w: 130 }], [
+      ['Roof', `${fmt(st.roofArea, 1)} m² ${+s.pitch > 0 ? `· pitch ${s.pitch}° facing ${compass((+s.slopeAz || 0) * D2R)}` : '· flat'} · setback ${s.setback ?? 0} m`],
+      ['Mounting', mountTxt(a) + (st.pitch && s.mount !== 'flush' ? ` · row pitch ${fmt(st.pitch, 2)} m` : '')],
+      ['Modules', `${st.count} x ${p.manufacturer} ${p.model} (${p.pmax} W, ${p.length}x${p.width} mm) = ${fmt(st.kwp, 2)} kWp · ${st.portrait ?? st.count} portrait / ${st.landscape ?? 0} landscape`],
+      ['Module coverage', `${fmt(st.moduleArea, 0)} m² modules · ${fmt(st.moduleArea / (st.trueArea || st.roofArea) * 100, 0)} % of the roof${st.weight ? ` · ${fmt(st.weight / 1000, 2)} t` : ''}`],
+      ['Orientation', st.faceAz2 != null ? `${compass(st.faceAz)} / ${compass(st.faceAz2)} faces, tilt ${fmt(st.tilt ?? s.tilt, 0)}°` : `${Math.round((st.faceAz ?? Math.PI) / D2R)}° (${compass(st.faceAz ?? Math.PI)}), tilt ${fmt(st.tilt ?? (s.mount === 'tilted' ? s.tilt : 0), 1)}°`]]); });
+  // ---------- shading ----------
+  const C = project.check, ckA = areas.filter(a => C?.areas?.[a.id]?.sig === sigOf(a));
+  if (ckA.length){
+    newPage(); H1('Shading analysis');
+    para('Clear-sky simulation on the 21st of each month every 30 minutes, including obstacles, parapets and row-to-row shading. Electrical loss counts each module as 3 bypass-diode sections x 2 half-cut halves; a half is lost as soon as one of its cells is shaded.');
+    table([{ t: 'Area', w: 40 }, { t: 'Modules', w: 20, r: 1 }, { t: 'Electrical loss', w: 30, r: 1 }, { t: 'Irradiance loss', w: 30, r: 1 }, { t: 'Worst module', w: 30, r: 1 }, { t: 'Modules > 5 %', w: 30, r: 1 }],
+      ckA.map(a => { const c = C.areas[a.id]; return [a.name, a.modules.length, fmt(c.mean, 2) + ' %', c.irrMean != null ? fmt(c.irrMean, 2) + ' %' : '-', fmt(c.max, 1) + ' %', c.n5]; }));
+    const list = []; ckA.forEach(a => C.areas[a.id].losses.forEach((v, i) => list.push([a.name, i + 1, v, C.areas[a.id].irr?.[i]])));
+    const worst = list.sort((p, q) => q[2] - p[2]).slice(0, 10).filter(r => r[2] > 0);
+    if (worst.length){ H2('Most shaded modules'); table([{ t: '#', w: 10 }, { t: 'Area', w: 50 }, { t: 'Module', w: 25, r: 1 }, { t: 'Electrical loss', w: 35, r: 1 }, { t: 'Irradiance loss', w: 35, r: 1 }], worst.map((r, k) => [k + 1, r[0], r[1], fmt(r[2], 1) + ' %', r[3] != null ? fmt(r[3], 1) + ' %' : '-'])); }
+    if (C.mh){ const hrs = [...Array(24).keys()].filter(h => C.mh.some(r => r[h] != null));
+      H2('Loss by month and solar hour (%)'); ensure(12 * 5 + 10);
+      const cw = (CW - 12) / hrs.length, col = v => v == null ? [255, 255, 255] : v < 1 ? [214, 247, 236] : v < 3 ? [222, 245, 200] : v < 5 ? [255, 241, 191] : v < 10 ? [255, 214, 170] : [255, 190, 200];
+      font(6.5, 'normal', MUT); hrs.forEach((h, k) => doc.text(String(h), M + 12 + k * cw + cw / 2, y + 3, { align: 'center' })); y += 4;
+      C.mh.forEach((r, m) => { font(6.5, 'normal', MUT); doc.text(MON3[m], M, y + 3.4);
+        hrs.forEach((h, k) => { doc.setFillColor(...col(r[h])); doc.rect(M + 12 + k * cw, y, cw - 0.3, 4.6, 'F'); if (r[h] != null && r[h] >= 0.5){ font(6, 'normal', INK); doc.text(String(Math.round(r[h])), M + 12 + k * cw + cw / 2, y + 3.3, { align: 'center' }); } });
+        y += 5; });
+      y += 3; }
+  }
+  // ---------- electrical ----------
+  const eA = areas.filter(a => a.elec?.invId && a.strings?.list?.length);
+  if (eA.length){
+    newPage(); H1('Electrical design');
+    eA.forEach(a => { const d = designStrings(a); if (!d) return;
+      H2(`${a.name} · ${d.nInv} x ${d.inv.manufacturer} ${d.inv.model}`);
+      para(`Valid string length ${d.lim.nMin}-${d.lim.nMax} modules (Voc at ${T0.tMin} °C, Vmp at ${fmt(d.tCell, 0)} °C cell). ${d.strings.length} strings, ${d.unstrung} module(s) not strung.${a.strings.manual ? ' Strings drawn manually.' : ` Wiring: ${(WIRE_METHODS.find(w => w[0] === (a.elec.wire || 'u')) || [])[1]}.`}`, 8.5, INK);
+      table([{ t: 'String', w: 22 }, { t: 'Modules', w: 16, r: 1 }, { t: 'Face', w: 26 }, { t: 'Voc cold', w: 20, r: 1 }, { t: 'Vmp hot', w: 20, r: 1 }, { t: 'Jumpers', w: 16, r: 1 }],
+        d.strings.map(s => [s.label, s.n, s.group, fmt(s.n * d.T.vocCold, 0) + ' V', fmt(s.n * d.T.vmpHot, 0) + ' V', s.jumpers?.length || 0]));
+      H2('Checks');
+      table([{ t: '', w: 12 }, { t: 'Check', w: 168 }], elecChecks(d).map(c => [c.c === 'ok' ? 'OK' : c.c === 'w' ? 'WARN' : 'FAIL', c.t]), { bold: r => r[0] === 'FAIL' });
+      const cb = calcCabling(a);
+      if (cb){ H2('Cables and protection');
+        table([{ t: 'Item', w: 50 }, { t: 'Value', w: 130 }], [
+          ['DC string cable', `H1Z2Z2-K ${cb.Suni || 16} mm² (uniform, sized on the farthest string ${cb.worst.label}: ${fmt(cb.worst.Lpath, 0)} m, dV ${fmt(cb.worst.vd, 2)} %)`],
+          ['DC box', `${cb.through ? 'through (strings continue to the inverter)' : 'combining per MPPT'} · SPD Type 2 Ucpv >= ${cb.spd} V`],
+          ...cb.mppts.map(m => [`I${m.inv + 1}.M${m.mppt + 1}`, `${m.c} x ${m.n} modules · DC switch ${m.sw} A${m.fuse ? ` · gPV fuses ${m.fuse} A x ${m.c * 2}` : ''}${!cb.through ? ` · out ${m.Sc} mm²` : ''}`]),
+          ['AC feeder', `Cu XLPE ${cb.Sac} mm² · ${fmt(cb.Lac, 0)} m per inverter · dV ${fmt(cb.vdac, 2)} % · breaker ${cb.In} A 4P x ${cb.nInv}${cb.acFail ? ' · CHECK: limit not met' : ''}`]]);
+        H2('Bill of materials (DC/AC cabling)'); table([{ t: 'Item', w: 180 }], bomRows(cb).map(t => [t])); }
+    });
+  }
+  // ---------- energy ----------
+  if (T.annual){
+    newPage(); H1('Energy yield');
+    const st = areas.find(a => a.yield?.station)?.yield.station;
+    para(`Source: ${areas.some(a => a.yield?.src === 'pvwatts') ? 'NREL PVWatts V8' : 'manual monthly values'}${st ? ` · weather ${[st.city, st.country].filter(Boolean).join(', ')}${st.source ? ' (' + st.source + ')' : ''}` : ''}.`);
+    kpis([[fmt(T.annual / 1000, 1) + ' MWh', 'AC energy / year'], [fmt(T.spec, 0), 'kWh/kWp/yr'], [T.pr != null ? fmt(T.pr * 100, 1) + ' %' : '-', 'performance ratio']]);
+    ensure(52); const bw = CW / 12, mx = Math.max(...T.monthly), bh = 38;
+    T.monthly.forEach((v, m) => { const h = v / mx * bh; doc.setFillColor(255, 176, 32); doc.rect(M + m * bw + 1.5, y + bh - h, bw - 3, h, 'F'); font(6.5, 'normal', MUT); doc.text(MON3[m], M + m * bw + bw / 2, y + bh + 4, { align: 'center' }); font(6, 'normal', INK); doc.text(fmt(v / 1000, 1), M + m * bw + bw / 2, y + bh - h - 1, { align: 'center' }); });
+    y += bh + 8; para('Monthly AC energy (MWh).');
+    const LC = lossChainTotals(T.areas);
+    if (LC){ H2('Loss diagram'); let e = LC.yref;
+      table([{ t: 'Step', w: 90 }, { t: 'Change', w: 30, r: 1 }, { t: 'Energy (kWh)', w: 40, r: 1 }],
+        [['Reference yield (POA ' + fmt(LC.poaY, 0) + ' kWh/m² x kWp)', '', fmt(LC.yref, 0)], ...LC.rows.filter(r => Math.abs(r.pct) >= 0.005).map(r => { e -= r.loss; return [r.lbl, (r.loss < 0 ? '+' : '-') + fmt(Math.abs(r.pct), 2) + ' %', fmt(e, 0)]; }), ['AC energy · PR ' + fmt(LC.ac / LC.yref * 100, 1) + ' %', '', fmt(LC.ac, 0)]],
+        { bold: r => /^(Reference|AC energy)/.test(r[0]) }); }
+    else { const al = areaLosses(areas[0]); para(`System losses used: ${Object.entries(al.L).filter(([, v]) => +v).map(([k, v]) => `${k} ${fmt(+v, 1)} %`).join(', ')} -> total ${fmt(al.total, 1)} %.`); }
+  }
+  // ---------- finance ----------
+  if (fc?.ok){
+    ensure(90); H1('Financial analysis');
+    kpis([[fmt(fc.payback, 1) + ' yr', 'simple payback'], [fc.irr == null ? '-' : fmt(fc.irr * 100, 1) + ' %', `IRR (${fc.N} yr)`], ['$' + fmt(fc.npv / 1000, 1) + 'k', `NPV @ ${F.disc} %`], ['$' + fmt(fc.lcoe, 3), 'LCOE / kWh']]);
+    table([{ t: 'Assumption', w: 60 }, { t: 'Value', w: 120 }], [['Investment', '$' + fmt(fc.capex, 0) + (F.capex ? '' : ` ($${F.costWp}/Wp)`)], ['Energy value', `$${F.tariff}/kWh · escalation ${F.esc} %/yr`], ['O&M', `${F.om} % of investment per year`], ['Degradation', `${F.deg} %/yr`], ['Period / discount rate', `${fc.N} years / ${F.disc} %`], ['CO2 avoided', `${fmt(fc.co2Y, 1)} t/yr · ${fmt(fc.co2Life, 0)} t over ${fc.N} years (${F.co2 ?? 0.7} kg/kWh)`]]);
+    ensure(50); const vals = [-fc.capex, ...fc.flows.map(f => f.cum)], mn = Math.min(0, ...vals), mx = Math.max(1, ...vals), gh = 40;
+    const X = i => M + i / (vals.length - 1) * CW, Y = v => y + gh - (v - mn) / (mx - mn) * gh;
+    doc.setDrawColor(...LINE); doc.setLineWidth(0.3); doc.line(M, Y(0), M + CW, Y(0));
+    doc.setDrawColor(46, 180, 130); doc.setLineWidth(0.7); for (let i = 1; i < vals.length; i++) doc.line(X(i - 1), Y(vals[i - 1]), X(i), Y(vals[i]));
+    font(7, 'normal', MUT); doc.text('year 0', M, y + gh + 4); doc.text('year ' + (vals.length - 1), M + CW, y + gh + 4, { align: 'right' }); y += gh + 8;
+    para('Cumulative cash flow ($).');
+  }
+  // ---------- assumptions ----------
+  ensure(40); H2('Notes and limits');
+  para('Design prepared remotely from satellite imagery; dimensions, roof condition, structure, obstacles and cable routes must be confirmed on site before procurement. Shading uses a clear-sky geometric model; energy uses NREL PVWatts with the losses listed. Cable sizes follow EN 50618 / IEC 60364-5-52 ampacities and the voltage-drop limits set in the project; protection devices must be confirmed against local regulations and the final single-line diagram. Financial figures are estimates and not investment advice.');
+  footer();
+  return doc;
+}
+function mountTxt(a){ const s = a.settings, st = a.stats;
+  return s.mount === 'tilted' ? `tilted rows ${s.tilt}° ${s.orientation}${+s.tableRows > 1 ? ` (${s.tableRows} high)` : ''}` : s.mount === 'ew' ? `East-West ${s.tilt}° ${s.orientation}` : (+s.pitch > 0 ? `flush on ${s.pitch}° roof` : 'flush, flat roof') + (s.flushTilt !== '' && s.flushTilt != null ? `, tilt kit ${s.flushTilt}°` : ''); }
+// Vector layout drawing: roof areas, obstacles, modules coloured by string, north arrow and scale bar
+function drawLayoutPDF(doc, x0, y0, w, h, K){
+  const O = projOrigin(), P = makeProj(O), pts = [];
+  project.areas.forEach(a => a.ring.forEach(q => pts.push(P.fwd(q)))); (project.obstacles || []).forEach(o => o.ring.forEach(q => pts.push(P.fwd(q))));
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]), bx = [Math.min(...xs), Math.max(...xs)], by = [Math.min(...ys), Math.max(...ys)];
+  const pad = 4, s = Math.min((w - 2 * pad) / Math.max(1, bx[1] - bx[0]), (h - 2 * pad - 6) / Math.max(1, by[1] - by[0]));
+  const ox = x0 + (w - (bx[1] - bx[0]) * s) / 2, oy = y0 + pad + (h - 6 - 2 * pad - (by[1] - by[0]) * s) / 2;
+  const tr = q => { const v = P.fwd(q); return [ox + (v[0] - bx[0]) * s, oy + (by[1] - v[1]) * s]; };
+  const poly = (ring, style) => { const p = ring.map(tr); doc.lines(p.slice(1).map((q, i) => [q[0] - p[i][0], q[1] - p[i][1]]), p[0][0], p[0][1], [1, 1], style, true); };
+  doc.setDrawColor(230, 232, 238); doc.setLineWidth(0.3); doc.roundedRect(x0, y0, w, h, 2, 2, 'S');
+  project.areas.forEach(a => {
+    doc.setFillColor(255, 247, 236); doc.setDrawColor(255, 138, 61); doc.setLineWidth(0.5); poly(a.ring, 'FD');
+    const col = {}; (a.strings?.list || []).forEach(st => st.mods.forEach(i => col[i] = st.color));
+    doc.setLineWidth(0.08);
+    (a.modules || []).forEach((m, i) => { const c = col[i]; doc.setFillColor(...(c ? lighten(c, 0.35) : [70, 100, 170])); doc.setDrawColor(255, 255, 255); poly(m, 'FD'); });
+    if (s > 2.5) (a.strings?.list || []).forEach(st => { const ms = st.mods.map(i => a.modules[i]).filter(Boolean); if (!ms.length) return; const c = tr(centroid(ms[Math.floor(ms.length / 2)])); K.font(Math.min(6, s * 0.9), 'bold', [27, 31, 51]); doc.text(st.label, c[0], c[1] + 0.8, { align: 'center' }); });
+    const c = tr(centroid(a.ring)); K.font(7.5, 'bold', [180, 80, 20]); doc.text(pdfTxt(a.name), c[0], Math.max(y0 + 4, Math.min(...a.ring.map(q => tr(q)[1])) - 1.2), { align: 'center' });
+    if (a.cab?.pos && a.strings){ const v = tr(a.cab.pos); doc.setFillColor(255, 176, 32); doc.rect(v[0] - 1.6, v[1] - 1.1, 3.2, 2.2, 'F'); K.font(5.5, 'bold', [27, 31, 51]); doc.text('DC', v[0], v[1] + 0.7, { align: 'center' }); }
+  });
+  (project.obstacles || []).forEach(o => { doc.setFillColor(255, 205, 210); doc.setDrawColor(220, 60, 80); doc.setLineWidth(0.3); poly(o.ring, 'FD'); });
+  // north arrow (north = up) and scale bar
+  const nx = x0 + w - 8, ny = y0 + 6; doc.setFillColor(27, 31, 51); doc.triangle(nx, ny, nx - 2, ny + 6, nx + 2, ny + 6, 'F'); K.font(7, 'bold', [27, 31, 51]); doc.text('N', nx, ny + 10, { align: 'center' });
+  const nice = [1, 2, 5, 10, 20, 50, 100, 200], L = nice.find(v => v * s >= 18) || 200, sx = x0 + 5, sy = y0 + h - 5;
+  doc.setDrawColor(27, 31, 51); doc.setLineWidth(0.5); doc.line(sx, sy, sx + L * s, sy); doc.line(sx, sy - 1, sx, sy + 1); doc.line(sx + L * s, sy - 1, sx + L * s, sy + 1);
+  K.font(7, 'normal', [107, 114, 128]); doc.text(`${L} m`, sx + L * s + 2, sy + 1);
 }
 // ---- Exports: DXF drawing (R12 ASCII, metres) and PVsyst design summary -------
 function projOrigin(){ const A = project.areas.filter(a => a.ring?.length); return A.length ? centroid(A[0].ring) : (project.site ? [project.site.lng, project.site.lat] : [0, 0]); }
