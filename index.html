@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.5 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.6 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -1585,7 +1585,7 @@ function renderSheet(keepScroll){
         <div class="stat"><b>${st.weight ? fmt(st.weight / 1000, 2) + ' t' : '—'}</b><small>module weight</small></div>
         <div class="stat" style="grid-column:span 3"><b style="font-size:14px">${st.portrait ?? st.count} portrait · ${st.landscape ?? 0} landscape${st.tables != null ? ` · ${st.tables} table(s)` : ''}</b><small>${st.directionsTried || 1} row direction(s) tested${st.pitch > 0 || s.mount === 'tilted' ? '' : ''} · lighter blue = landscape fill</small></div>
       </div>
-      <div class="rowBtns"><button class="sbtn" id="editMods">✋ Add / remove modules</button></div>` : ''}`;
+      <div class="rowBtns"><button class="sbtn" id="editMods">✋ Add / remove modules</button><button class="sbtn" id="cmpLay">⚖ Compare layouts</button></div>` : ''}`;
   }
   sh.innerHTML = `
     <div class="handle" id="sheetHandle"></div>
@@ -1628,6 +1628,7 @@ function renderSheet(keepScroll){
   if ($('#editShape')) $('#editShape').onclick = () => startEdit('area', a.id);
   if ($('#newArea')) $('#newArea').onclick = () => startDraw('roof');
   if ($('#editMods')) $('#editMods').onclick = () => startModEdit(a.id);
+  if ($('#cmpLay')) $('#cmpLay').onclick = () => openScenarios(a.id);
   sh.querySelectorAll('[data-slope]').forEach(b => b.onclick = () => { const i = +b.dataset.slope; s.slopeEdge = i; s.slopeAz = Math.round(((nrmAll[i] / D2R) % 360 + 360) % 360); changed(); });
   if ($('#clearPar')) $('#clearPar').onclick = () => { s.parapets = []; changed(); };
   if ($('#clearSb')) $('#clearSb').onclick = () => { s.setbacks = []; changed(); };
@@ -2786,6 +2787,121 @@ function openResults(){
     markDirty(); openResults(); });
   $('#runY').onclick = () => { $('#runY').innerHTML = '<span class="spinner"></span> Asking PVWatts…'; $('#runY').disabled = true;
     runYield(() => openResults()).catch(err => { $('#runY').disabled = false; $('#runY').textContent = '▶ Try again'; $('#yErr').textContent = 'PVWatts: ' + err.message + '. Check the key and connection, or enter monthly values manually below.'; }); };
+}
+// ---- Layout scenarios: same roof, different mounting / tilt / orientation -----------------
+function scenarioList(a){
+  const s = a.settings, pitched = +s.pitch > 0, out = [{ key: 'cur', name: 'Current layout', set: null }];
+  const same = set => !a.manual && Object.entries(set).every(([k, v]) => String(s[k] ?? '') === String(v));
+  const add = (name, set) => { if (!same(set)) out.push({ key: JSON.stringify(set), name, set }); };
+  if (pitched){ add('Flush · portrait', { mount: 'flush', flushTilt: '', orientation: 'portrait' }); add('Flush · landscape', { mount: 'flush', flushTilt: '', orientation: 'landscape' }); }
+  else {
+    add('Flush (flat) · portrait', { mount: 'flush', flushTilt: '', orientation: 'portrait' });
+    const opt = Math.round(optimumTilt(lat0(a)) / 5) * 5;
+    [...new Set([10, 15, 20, 25, Math.min(35, Math.max(10, opt))])].sort((x, y) => x - y).forEach(t => ['portrait', 'landscape'].forEach(o => add(`Tilted ${t}° · ${o}`, { mount: 'tilted', tilt: t, orientation: o, rowGap: '' })));
+    add('East–West 10° · landscape', { mount: 'ew', tilt: 10, orientation: 'landscape', rowGap: '' });
+    add('East–West 10° · portrait', { mount: 'ew', tilt: 10, orientation: 'portrait', rowGap: '' });
+  }
+  return out;
+}
+// Annual clear-sky energy index of one layout (obstacles, parapets and row-to-row shading included), async by month
+function scenarioEnergy(tmp, onDone){
+  const O = sunSite(), lat = O[1], st = tmp.stats, s = tmp.settings, n = tmp.modules.length;
+  const pl = areaPlane(tmp), planes = tmp.modules.map((_, i) => s.mount === 'ew' ? { tilt: (st.tilt ?? +s.tilt ?? 0) * D2R, az: (tmp.faces || [])[i] === 'B' ? st.faceAz2 : st.faceAz } : pl);
+  const E = new Float64Array(n), E0 = new Float64Array(n), months = [...Array(12).keys()];
+  const step = () => {
+    const m = months.shift();
+    if (m == null){
+      const e = E.reduce((x, y) => x + y, 0), e0 = E0.reduce((x, y) => x + y, 0);
+      return onDone({ idx: e / 1000, shade: e0 ? (1 - e / e0) * 100 : 0 });
+    }
+    const keep = project.areas; project.areas = [tmp];
+    try{
+      const dec = declination(doyOf(`${m + 1}-21`));
+      for (let h = -7.5; h <= 7.5; h += 1){
+        const sn = sunAt(lat, dec, h); if (sn.el < 2 * D2R) continue;
+        const am = 1 / Math.sin(sn.el), dni = 1353 * Math.pow(0.7, Math.pow(am, 0.678)), fr = sunScene(sn, O).fracs;
+        for (let i = 0; i < n; i++){ const p = planes[i], cosI = Math.sin(sn.el) * Math.cos(p.tilt) + Math.cos(sn.el) * Math.sin(p.tilt) * Math.cos(sn.az - p.az);
+          const wb = dni * Math.max(0, cosI), wd = 0.1 * dni * (1 + Math.cos(p.tilt)) / 2, f = fr['0:' + i] || 0;
+          E0[i] += wb + wd; E[i] += wb * (1 - f) + wd; }
+      }
+    } finally { project.areas = keep; }
+    setTimeout(step, 0);
+  };
+  step();
+}
+// Flush modules run hotter (no rear ventilation): PVWatts roof-mount vs open-rack ≈ 2–3 % per year
+const THERMAL = { flush: 0.975, ew: 0.99, tilted: 1 };
+let scenRes = null;
+function runScenarios(a, onProg){
+  const list = scenarioList(a), pnl = panelById(a.settings.panelId), res = [];
+  const next = () => {
+    const sc = list[res.length]; if (!sc) return onProg(res, true);
+    const set = sc.set ? { ...a.settings, ...sc.set } : a.settings;
+    let tmp;
+    if (!sc.set) tmp = { ...a };
+    else { const r = computeLayout(a.ring, panelById(set.panelId), set, layoutOpts({ ...a, settings: set })); tmp = { ...a, settings: set, modules: r.modules, orients: r.orients, faces: r.faces, levels: r.levels, stats: r.stats }; }
+    if (!tmp.modules?.length){ res.push({ ...sc, n: 0, kwp: 0, shade: 0, idx: 0 }); onProg(res, false); return setTimeout(next, 0); }
+    scenarioEnergy(tmp, ({ idx, shade }) => {
+      res.push({ ...sc, n: tmp.modules.length, kwp: tmp.modules.length * pnl.pmax / 1000, shade, idx: idx * pnl.pmax / 1000 * (THERMAL[set.mount] ?? 1), tmp });
+      onProg(res, false); setTimeout(next, 0);
+    });
+  };
+  next();
+}
+function scenFin(kwp, annual, base){
+  const F = project.fin; if (!F || !(+F.tariff > 0)) return null;
+  const keep = F.capex; if (F.capex !== '' && +F.capex > 0 && base) F.capex = +F.capex * kwp / base.kwp;
+  const r = finCalc({ kwp, annual }); F.capex = keep; return r.ok ? r : null;
+}
+function openScenarios(id){
+  const a = areaById(id || selectedAreaId); if (!a?.modules?.length) return toast('Distribute panels first');
+  resProject(); curStep = 'layout';
+  const draw = (res, done) => {
+    const base = res.find(r => r.key === 'cur'), y = a.yield && a.yield.src === 'pvwatts' && a.yield.sig === sigOf(a) ? a.yield.monthly.reduce((x, v) => x + v, 0) : null;
+    const k = y && base?.idx ? y / base.idx : null;   // scale clear-sky index to PVWatts kWh
+    res.forEach(r => { r.kwh = r.pvw != null ? r.pvw : k ? r.idx * k : null; r.fin = r.kwh ? scenFin(r.kwp, r.kwh, base) : null; });
+    const val = r => r.kwh != null && res.every(x => !x.n || x.kwh != null) ? r.kwh : r.idx;
+    const best = res.filter(r => r.n).reduce((b, r) => !b || val(r) > val(b) ? r : b, null);
+    const bestSp = res.filter(r => r.n).reduce((b, r) => !b || val(r) / r.kwp > val(b) / b.kwp ? r : b, null);
+    const rel = r => base?.idx ? r.idx / base.idx * 100 : 0;
+    const sh = openSheetHtml(`${sheetHead(7, '⚖ Compare layouts', esc(a.name) + ' · same roof, setbacks, obstacles and shading rule')}
+      ${done ? '' : `<div class="note"><span class="spinner"></span> Simulating ${res.length + 1} / ${scenarioList(a).length}…</div>`}
+      <div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:11.5px;width:100%">
+        <tr style="color:var(--muted)"><td>Layout</td><td style="text-align:right">kWp</td><td style="text-align:right">Shade</td><td style="text-align:right">${k || res.some(r => r.pvw != null) ? 'MWh/yr' : 'Energy'}</td><td style="text-align:right">kWh/kWp</td>${res.some(r => r.fin) ? '<td style="text-align:right">Payback</td>' : ''}<td></td></tr>
+        ${res.map((r, i) => `<tr style="border-top:1px solid var(--line);${r === best ? 'background:rgba(46,230,168,.10)' : ''}">
+          <td style="padding:7px 4px 7px 0">${esc(r.name)}${r === best ? ' <b style="color:var(--ok)">★ most energy</b>' : ''}${r === bestSp && r !== best ? ' <b style="color:var(--sun)">★ best per kWp</b>' : ''}<br><small style="color:var(--muted)">${r.n} modules${r.pvw != null ? ' · PVWatts' : ''}</small></td>
+          <td style="text-align:right">${fmt(r.kwp, 1)}</td><td style="text-align:right">${r.n ? fmt(r.shade, 1) + ' %' : '—'}</td>
+          <td style="text-align:right"><b>${!r.n ? '—' : r.kwh ? fmt(r.kwh / 1000, 1) : fmt(rel(r), 0) + ' %'}</b></td>
+          <td style="text-align:right">${!r.n ? '—' : r.kwh ? fmt(r.kwh / r.kwp, 0) : fmt(r.idx / r.kwp / (base.idx / base.kwp) * 100, 0) + ' %'}</td>
+          ${res.some(x => x.fin) ? `<td style="text-align:right">${r.fin?.payback != null ? fmt(r.fin.payback, 1) + ' yr' : '—'}</td>` : ''}
+          <td style="text-align:right">${r.set && r.n && done ? `<button class="sbtn" data-apply="${i}" style="height:30px;padding:0 10px">Apply</button>` : ''}</td></tr>`).join('')}
+      </table></div>
+      <div class="note">${k ? 'Energy scaled from this area’s PVWatts result by the clear-sky ratio of each layout.' : res.some(r => r.pvw != null) ? 'Rows marked PVWatts use real weather data.' : 'Energy relative to the current layout (= 100 %). Run step 11 first to see MWh and payback.'} Clear-sky model (21st of each month, hourly) with obstacles, parapets and row-to-row shading; flush −2.5 % and East–West −1 % for hotter modules. Shade = beam shading loss on the module surface. ★ most energy = best for the roof; ★ best per kWp = best use of each module bought.</div>
+      ${done ? `<div class="rowBtns"><button class="sbtn" id="scPvw">☀ Refine all with PVWatts</button></div><div class="note" id="scErr" style="color:var(--danger)"></div>` : ''}
+      ${navFooter(7)}`);
+    sh.querySelectorAll('[data-apply]').forEach(b => b.onclick = () => { const r = res[+b.dataset.apply]; if (!confirm(`Apply "${r.name}" to ${a.name}? Strings and results of this area will be redone.`)) return;
+      Object.assign(a.settings, r.set); LS.set('solarscout.lastSettings', { ...a.settings, parapets: undefined, setbacks: undefined });
+      const t = r.tmp; Object.assign(a, { modules: t.modules, orients: t.orients, faces: t.faces, levels: t.levels, stats: t.stats, manual: false, strings: null }); delete a.yield;
+      if (a.elec?.invId) runStrings(a); markDirty(); renderAll(); toast(`${r.name}: ${r.n} modules · ${fmt(r.kwp, 2)} kWp`); openStep(7); });
+    if ($('#scPvw')) $('#scPvw').onclick = async () => {
+      const btn = $('#scPvw'); btn.disabled = true;
+      try{
+        const R = resProject(), wiring = areaLosses(a).L.wiring;
+        for (const [i, r] of res.entries()){
+          if (!r.n) continue; btn.innerHTML = `<span class="spinner"></span> PVWatts ${i + 1}/${res.length}…`;
+          const L = { ...R.losses, shading: r.shade, wiring }, tot = (1 - Object.values(L).reduce((p, v) => p * (1 - (+v || 0) / 100), 1)) * 100;
+          const p = panelById(r.tmp.settings.panelId); let sum = 0;
+          for (const ar of pvwArrays(r.tmp)){ const { part, ...prm } = ar; if (prm.system_capacity <= 0) continue;
+            const js = await callPVWatts({ ...prm, timeframe: 'monthly', lat: centroid(a.ring)[1].toFixed(5), lon: centroid(a.ring)[0].toFixed(5), losses: tot.toFixed(2), module_type: (p.eff || 0) >= 20 ? 1 : 0, inv_eff: R.invEff, dataset: R.dataset });
+            sum += js.outputs.ac_annual; }
+          r.pvw = sum;
+        }
+        draw(res, true);
+      } catch(err){ btn.disabled = false; btn.textContent = '☀ Try PVWatts again'; $('#scErr').textContent = 'PVWatts: ' + err.message; }
+    };
+  };
+  if (scenRes && scenRes.id === a.id && scenRes.sig === sigOf(a) + JSON.stringify(a.settings) + JSON.stringify(project.obstacles.length)) return draw(scenRes.res, true);
+  runScenarios(a, (res, done) => { if (done) scenRes = { id: a.id, sig: sigOf(a) + JSON.stringify(a.settings) + JSON.stringify(project.obstacles.length), res }; draw(res, done); });
 }
 // ---- Exports: DXF drawing (R12 ASCII, metres) and PVsyst design summary -------
 function projOrigin(){ const A = project.areas.filter(a => a.ring?.length); return A.length ? centroid(A[0].ring) : (project.site ? [project.site.lng, project.site.lat] : [0, 0]); }
