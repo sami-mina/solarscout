@@ -258,7 +258,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
       Open project <span class="badge" id="projCount">0</span>
     </button>
   </div>
-  <div class="ver">v1.1.1 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
+  <div class="ver">v1.2 · Guided PV design: site → shading → layout → strings → cabling → yield & payback</div>
 </section>
 
 <!-- ============ PROJECTS ============ -->
@@ -279,7 +279,7 @@ h4{margin:20px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:1.2
   <div class="topbar">
     <button class="iconbtn" id="btnBack"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
     <form class="search" id="searchForm" autocomplete="off">
-      <input id="q" type="search" placeholder="Address, place or lat, lng" enterkeyhint="search">
+      <input id="q" type="search" placeholder="Address, coordinates or map link" enterkeyhint="search">
       <button type="submit" id="qBtn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></button>
     </form>
     <button class="iconbtn" id="btnGps" title="Use my location"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#FFB020" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
@@ -1053,12 +1053,35 @@ function goTo(lng, lat, label){
   renderSteps();
 }
 
+// Optimum fixed tilt for annual yield — empirical fit to PVWatts/NSRDB-type data (Jacobson & Jadhav, Solar Energy 2018)
+function optimumTilt(lat){ const L = Math.min(66, Math.abs(lat)); return Math.max(0, 1.3793 + L * (1.2011 + L * (-0.014404 + L * 0.000080509))); }
+// ---------------- Coordinates from text: decimal, DMS, Google Maps / Apple / OSM links ----------------
+function parseCoords(q){
+  q = String(q || '').trim(); if (!q) return null;
+  const ok = (la, lo) => isFinite(la) && isFinite(lo) && Math.abs(la) <= 90 && Math.abs(lo) <= 180 && !(la === 0 && lo === 0) ? { lat: la, lng: lo } : null;
+  try { q = decodeURIComponent(q); } catch(e){}
+  // Google "!3d<lat>!4d<lng>" (exact pin) first, then @lat,lng / q= / ll= / query= / center=
+  let m = q.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/); if (m) return ok(+m[1], +m[2]);
+  m = q.match(/(?:[?&](?:q|query|ll|center|destination|daddr|sll)=|@|[#&]map=\d+\/)\s*(-?\d+(?:\.\d+)?)\s*[,/]\s*(-?\d+(?:\.\d+)?)/); if (m) return ok(+m[1], +m[2]);
+  // DMS: 33°51'17.0"N 35°32'13.2"E  (also 33 51 17 N, 35 32 13 E)
+  const dms = /(\d+(?:\.\d+)?)\s*[°º d]\s*(?:(\d+(?:\.\d+)?)\s*['′’m]?\s*)?(?:(\d+(?:\.\d+)?)\s*(?:["″”]|''|s)?\s*)?([NSEW])/gi;
+  const parts = [...q.matchAll(dms)];
+  if (parts.length >= 2){
+    const v = parts.slice(0, 2).map(p => { let x = +p[1] + (+p[2] || 0) / 60 + (+p[3] || 0) / 3600; if (/[SW]/i.test(p[4])) x = -x; return { x, ax: /[NS]/i.test(p[4]) ? 'lat' : 'lng' }; });
+    const la = v.find(t => t.ax === 'lat'), lo = v.find(t => t.ax === 'lng'); if (la && lo) return ok(la.x, lo.x);
+  }
+  // decimal with optional hemisphere letters: "33.8547, 35.537" or "33.8547 N 35.537 E"
+  m = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*°?\s*([NS])?\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*°?\s*([EW])?\s*$/i);
+  if (m){ let la = +m[1], lo = +m[3]; if (/S/i.test(m[2] || '')) la = -Math.abs(la); if (/W/i.test(m[4] || '')) lo = -Math.abs(lo); return ok(la, lo); }
+  return null;
+}
 // ---------------- Search & GPS ----------------
 $('#searchForm').onsubmit = async e => {
   e.preventDefault();
   const q = $('#q').value.trim(); if (!q) return;
-  const m = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
-  if (m){ const lat = +m[1], lng = +m[2]; if (Math.abs(lat) <= 90 && Math.abs(lng) <= 180) return goTo(lng, lat, `${lat.toFixed(5)}, ${lng.toFixed(5)}`); }
+  const c = parseCoords(q);
+  if (c) return goTo(c.lng, c.lat, `${c.lat.toFixed(5)}, ${c.lng.toFixed(5)}`);
+  if (/goo\.gl|maps\.app/i.test(q)) { toast('Short links can\'t be opened here — in Google Maps, long-press the pin and copy the coordinates'); return; }
   const box = $('#results'); box.style.display = 'block'; box.innerHTML = `<div style="display:flex;gap:10px;align-items:center"><span class="spinner"></span> Searching…</div>`;
   try{
     const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&addressdetails=0&q=${encodeURIComponent(q)}`, { headers: { 'Accept-Language': navigator.language || 'en' } });
@@ -1148,7 +1171,9 @@ function openSite(){
       <div><div class="inpLbl">Longitude</div><div class="inp"><input id="sLng" inputmode="decimal" value="${L ? L.lng.toFixed(6) : ''}" placeholder="35.537000"><span>°</span></div></div>
     </div>
     <div class="rowBtns"><button class="sbtn" id="sGo">Go to coordinates</button><button class="sbtn" id="sGps">◎ My location</button></div>
-    <div class="note">Decimal degrees (south and west negative). The search bar also accepts "lat, lng".</div>
+    <div class="inpLbl" style="margin-top:10px">Or paste anything: Google Maps link, "33°51'17"N 35°32'13"E", "33.8547, 35.537"</div>
+    <div class="inp"><input id="sPaste" placeholder="paste coordinates or a map link"><span>⤶</span></div>
+    <div class="note">Decimal degrees (south and west negative). Google Maps: long-press the building → tap the coordinates to copy them.</div>
     <h4>Climate for design</h4>
     <div class="grid2">
       <div><div class="inpLbl">Record low (ambient)</div>${num('tMin', T.tMin, '°C')}</div>
@@ -1160,7 +1185,8 @@ function openSite(){
     <div class="note">Temperatures drive the string voltage limits (step 9). Time zone is only used for clock times in the sun simulation.</div>
     ${navFooter(1)}`);
   const go = () => { const la = +$('#sLat').value.replace(',', '.'), ln = +$('#sLng').value.replace(',', '.'); if (isNaN(la) || isNaN(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180) return toast('Check the coordinates'); closeSheet(); goTo(ln, la, `${la.toFixed(5)}, ${ln.toFixed(5)}`); };
-  $('#sGo').onclick = go; $('#sGps').onclick = () => { closeSheet(); $('#btnGps').click(); };
+  $('#sGo').onclick = go;
+  $('#sPaste').onchange = e => { const c = parseCoords(e.target.value); if (!c) return toast('Could not read coordinates from that text'); $('#sLat').value = c.lat.toFixed(6); $('#sLng').value = c.lng.toFixed(6); go(); }; $('#sGps').onclick = () => { closeSheet(); $('#btnGps').click(); };
   sh.querySelectorAll('[data-num]').forEach(i => i.onchange = () => { const x = +i.value.replace(',', '.'); if (isNaN(x)) return; if (i.dataset.num === 'tz'){ if (x >= -12 && x <= 14){ project.sunTz = x; } } else T[i.dataset.num] = x; markDirty(); });
 }
 // Step 3 — Obstacles
@@ -1194,6 +1220,7 @@ function openShade(){
     <h4>Annual loss threshold</h4>
     <div class="grid2" style="align-items:end"><div><div class="inpLbl">Max shading loss per spot</div>${num('maxLoss', R.maxLoss, '%')}</div>
       <button class="sbtn" id="mapTog" style="height:44px;justify-content:center">${showShadeMap ? '🙈 Hide shade map' : '🗺️ Show shade map'}</button></div>
+    <div class="inpLbl" style="margin-top:10px">Shade map opacity</div><input id="smOp" type="range" min="0.2" max="1" step="0.05" value="${shadeOpacity}" style="width:100%">
     <div class="note" style="line-height:1.6">${share || 'Draw a roof to see its shade map.'}</div>
     <div class="note">Shade map: share of the yearly clear-sky sunlight on the module plane lost to obstacle and parapet shadows (21st of each month, every 30 min). Yellow ≈ 1–3 %, orange ≈ 5 %, pink ≈ 10 %, purple ≥ 30 %.</div>
     <div class="rowBtns"><button class="sbtn" id="goSun">☀ Sun & shadow simulation</button></div>
@@ -1207,6 +1234,7 @@ function openShade(){
     if (i.dataset.num === 'maxLoss') R.maxLoss = Math.max(0, Math.min(100, x)); else R[i.dataset.num] = Math.max(4, Math.min(20, x));
     Object.keys(shadeCache).forEach(k => delete shadeCache[k]); apply(); });
   $('#mapTog').onclick = () => { showShadeMap = !showShadeMap; renderAll(); openShade(); };
+  $('#smOp').oninput = e => { shadeOpacity = +e.target.value; if (mapReady) map.setPaintProperty('shade-map', 'fill-opacity', shadeOpacity); };
   $('#goSun').onclick = () => enterSun();
 }
 // Step 8 — Check
@@ -1214,19 +1242,49 @@ function openCheck(){
   const C = project.check, stale = !stepDone('check');
   const rows = project.areas.filter(a => a.modules?.length).map(a => { const c = C?.areas?.[a.id]; if (!c || c.sig !== sigOf(a)) return `<div class="edgeRow" style="grid-template-columns:1fr"><div><b>${esc(a.name)}</b><small>not checked yet</small></div></div>`;
     const hist = [[0, 1], [1, 3], [3, 5], [5, 10], [10, 101]].map(([lo, hi]) => c.losses.filter(v => v >= lo && v < hi).length);
-    return `<div class="edgeRow" style="grid-template-columns:1fr"><div><b>${esc(a.name)}</b> · ${c.losses.length} modules · mean loss <b style="color:${lossColor(c.mean)}">${fmt(c.mean, 1)} %</b> · worst ${fmt(c.max, 1)} %
+    return `<div class="edgeRow" style="grid-template-columns:1fr"><div><b>${esc(a.name)}</b> · ${c.losses.length} modules · electrical loss <b style="color:${lossColor(c.mean)}">${fmt(c.mean, 1)} %</b>${c.irrMean != null ? ` · irradiance loss ${fmt(c.irrMean, 1)} %` : ''} · worst ${fmt(c.max, 1)} %
       <small>${hist.map((k, i) => `<span style="color:${lossColor([0.5, 2, 4, 7, 20][i])}">■</span> ${['<1', '1–3', '3–5', '5–10', '>10'][i]} %: ${k}`).join(' · ')}</small></div></div>`; }).join('');
   const sh = openSheetHtml(`${sheetHead(8, '🔎 Shading check', C ? `Last run ${new Date(C.at).toLocaleString()} · rule: ${esc(C.rule)}` : 'Annual shading loss of each module in the final layout')}
     <button class="btn-primary go-btn" id="ckRun" style="margin-top:6px">${stale ? '▶ Run annual check' : '↻ Run again'}</button>
     <div style="margin-top:10px">${rows || '<div class="note">No modules laid out yet (step 7).</div>'}</div>
-    <div class="note">Includes obstacles, parapets and row-to-row shading (tilted rows). Clear-sky weighting on the module plane, 21st of each month every 30 min. Each module is split into its 3 bypass-diode sections × 2 half-cut halves: a shaded half costs 1/6 of the module, a fully shaded section 1/3 (e.g. row shade on the lower edge ≈ 50 % in portrait, 33 % in landscape). String mismatch is not modelled yet. Modules are coloured by loss on the map.</div>
+    ${checkExtras()}
+    <div class="note">Includes obstacles, parapets and row-to-row shading (tilted rows). Clear-sky weighting on the module plane, 21st of each month every 30 min. <b style="color:var(--txt)">Irradiance loss</b> = share of sunlight hitting the module surface that is blocked. <b style="color:var(--txt)">Electrical loss</b> = power lost: each module is split into its 3 bypass-diode sections × 2 half-cut halves, and a half is lost as soon as any of its cells is shaded (1/6 of the module; a fully shaded section 1/3 — e.g. row shade on the lower edge ≈ 50 % in portrait, 33 % in landscape). Electrical loss is the one used for yield. String mismatch is not modelled. Modules are coloured by electrical loss on the map.</div>
     <div class="rowBtns"><button class="sbtn" id="ckSun">☀ Sun & shadow simulation</button>${project.areas.some(a => a.modules?.length) ? '<button class="sbtn" id="ckEdit">✋ Remove shaded modules</button>' : ''}</div>
     ${navFooter(8)}`);
   $('#ckRun').onclick = () => { $('#ckRun').innerHTML = '<span class="spinner"></span> Computing the year…'; runCheck(() => { renderAll(); openCheck(); }); };
   $('#ckSun').onclick = () => enterSun();
+  sh.querySelectorAll('[data-zoom]').forEach(b => b.onclick = () => { const [aid, i] = b.dataset.zoom.split(':'), a = areaById(aid); if (!a) return; keepLoss = true; viewCheck = true; closeSheet(); map.flyTo({ center: centroid(a.modules[+i]), zoom: Math.max(map.getZoom(), 20.5), speed: 1.4 }); toast(`${a.name} · module ${+i + 1}: ${fmt(project.check.areas[aid].losses[+i], 1)} % annual loss`); });
+  if ($('#ckCsv')) $('#ckCsv').onclick = () => exportModulesCsv();
   if ($('#ckEdit')) $('#ckEdit').onclick = () => { const a = areaById(selectedAreaId) || project.areas.find(x => x.modules?.length); viewCheck = true; startModEdit(a.id); };
 }
 
+function checkExtras(){
+  const C = project.check; if (!C) return '';
+  const list = []; project.areas.forEach(a => { const c = C.areas?.[a.id]; if (c && c.sig === sigOf(a)) c.losses.forEach((v, i) => list.push({ a, i, v, irr: c.irr?.[i] })); });
+  if (!list.length) return '';
+  const worst = list.sort((x, y) => y.v - x.v).slice(0, 10).filter(x => x.v > 0);
+  const hrs = [...Array(24).keys()].filter(h => C.mh && C.mh.some(r => r[h] != null));
+  const cellC = v => v == null ? 'transparent' : v < 1 ? 'rgba(46,230,168,.25)' : v < 3 ? 'rgba(155,225,93,.45)' : v < 5 ? 'rgba(255,210,63,.6)' : v < 10 ? 'rgba(255,159,28,.75)' : 'rgba(255,84,112,.85)';
+  return `
+    ${worst.length ? `<h4>Worst modules</h4>${worst.map((x, k) => `<div class="edgeRow" style="grid-template-columns:28px 1fr 64px"><div class="e">${k + 1}</div><div>${esc(x.a.name)} · module ${x.i + 1}<small>electrical ${fmt(x.v, 1)} %${x.irr != null ? ` · irradiance ${fmt(x.irr, 1)} %` : ''}</small></div><button class="sbtn" data-zoom="${x.a.id}:${x.i}" style="height:34px;justify-content:center">↗ show</button></div>`).join('')}` : ''}
+    ${C.mh && hrs.length ? `<h4>Array loss by month × hour (%)</h4>
+    <div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:10px;width:100%">
+      <tr><td></td>${hrs.map(h => `<td style="text-align:center;color:var(--muted)">${h}</td>`).join('')}</tr>
+      ${C.mh.map((r, m) => `<tr><td style="color:var(--muted);padding-right:4px">${MON3[m]}</td>${hrs.map(h => `<td style="text-align:center;background:${cellC(r[h])};border:1px solid rgba(255,255,255,.05);padding:3px 0">${r[h] == null ? '' : r[h] < 0.5 ? '·' : Math.round(r[h])}</td>`).join('')}</tr>`).join('')}
+    </table></div>
+    <div class="note">Share of the array's clear-sky energy lost to shading in each month and solar hour (21st of the month). Read it like a PVsyst iso-shading table: where the red cells sit tells you which obstacle and season drive the loss.</div>` : ''}
+    <div class="rowBtns"><button class="sbtn" id="ckCsv">⤓ Module results (CSV)</button></div>`;
+}
+function exportModulesCsv(){
+  const C = project.check, rows = [['area', 'module', 'string', 'inverter', 'mppt', 'orientation', 'face', 'electrical_loss_pct', 'irradiance_loss_pct', 'lat', 'lng']];
+  project.areas.forEach(a => {
+    const c = C?.areas?.[a.id], ok = c && c.sig === sigOf(a), str = {};
+    (a.strings?.list || []).forEach(s => s.mods.forEach(i => str[i] = s));
+    (a.modules || []).forEach((m, i) => { const ce = centroid(m), s = str[i];
+      rows.push([a.name, i + 1, s?.label || '', s ? s.inv + 1 : '', s ? s.mppt + 1 : '', (a.orients || [])[i] === 'L' ? 'landscape' : 'portrait', (a.faces || [])[i] || 'A', ok ? c.losses[i] : '', ok && c.irr ? c.irr[i] : '', ce[1].toFixed(7), ce[0].toFixed(7)]); });
+  });
+  download(`solarscout-${slug(project.name || 'project')}-modules.csv`, rows.map(r => r.map(v => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v).join(',')).join('\n'), 'text/csv');
+}
 // ---------------- Steps bar ----------------
 function renderSteps(){
   const firstOpen = STEPS.find(x => !x.locked && !stepDone(x.k));
@@ -1441,6 +1499,7 @@ function renderSheet(keepScroll){
         <div><div class="inpLbl">Tilt</div>${num('tilt', s.tilt, '°')}</div>
         <div><div class="inpLbl">Row gap (empty = auto)</div>${num('rowGap', s.rowGap, 'm', 'auto')}</div>
       </div>
+      ${s.mount === 'tilted' ? `<div class="note" style="display:flex;align-items:center;gap:8px">Optimum tilt for annual yield here ≈ <b style="color:var(--txt)">${Math.round(optimumTilt(lat0(a)))}°</b> <button class="sbtn" id="useOpt" style="height:30px">Use</button><span style="color:var(--muted)">— lower tilts fit more rows on a roof; compare in Layout.</span></div>` : ''}
       <div class="note">${s.mount === 'ew' ? `East–West: back-to-back pairs (ridge running roughly N–S), faces look East and West. Auto gap between pairs: no shading during the step-4 window, at least the min aisle below.` : `Auto row gap: no row-to-row shading during the window of step 4 (${mdLabel(project.shade.md)}, ${hLabel(Math.min(project.shade.from, project.shade.to))}–${hLabel(Math.max(project.shade.from, project.shade.to))}). Rows face ${lat0(a) >= 0 ? 'south' : 'north'}.`}${+s.pitch > 0 ? ' Racks ignore the roof pitch.' : ''}</div>
       ${s.mount === 'ew' ? `<div class="grid2" style="margin-top:10px"><div><div class="inpLbl">Ridge gap (top)</div>${num('ridgeGap', s.ridgeGap ?? 0.1, 'm')}</div><div><div class="inpLbl">Min aisle between pairs</div>${num('ewAisle', s.ewAisle ?? 0.3, 'm')}</div></div>` : ''}` : `
       <div class="grid2" style="margin-top:12px">
@@ -1493,6 +1552,12 @@ function renderSheet(keepScroll){
     <h4>Module</h4>
     <div class="mods" id="mods">${mods}</div>
     <div style="display:flex;gap:8px;margin-top:10px"><button class="sbtn" id="importDb">⤓ Import panel database (.json / .csv)</button></div>
+    <details style="margin-top:10px"><summary class="lbl2" style="cursor:pointer">＋ Add a module manually (from its datasheet)</summary>
+      <div class="grid2" style="margin-top:8px">
+        ${[['manufacturer', 'Manufacturer', ''], ['model', 'Model', ''], ['pmax', 'Pmax', 'W'], ['eff', 'Efficiency', '%'], ['voc', 'Voc', 'V'], ['isc', 'Isc', 'A'], ['vmp', 'Vmp', 'V'], ['imp', 'Imp', 'A'], ['length', 'Length', 'mm'], ['width', 'Width', 'mm'], ['thickness', 'Thickness', 'mm'], ['weight', 'Weight', 'kg'], ['tcPmax', 'γ Pmax', '%/°C'], ['tcVoc', 'β Voc', '%/°C'], ['tcIsc', 'α Isc', '%/°C'], ['vmax', 'Max system V', 'V'], ['cells', 'Cells', '']].map(([k, l, u]) => `<div><div class="inpLbl">${l}</div><div class="inp"><input data-mf="${k}" ${['manufacturer', 'model'].includes(k) ? '' : 'inputmode="decimal"'}><span>${u}</span></div></div>`).join('')}
+      </div>
+      <button class="btn-primary go-btn" id="addMod" style="height:46px">Save module</button>
+    </details>
     <div class="note">Values from manufacturer datasheets — verify against the latest revision. CSV columns: manufacturer, model, pmax, voc, isc, vmp, imp, eff, length, width, thickness, weight, tcPmax, tcVoc, tcIsc, cells, vmax.</div>`;
   }
   if (step === 'layout'){
@@ -1564,6 +1629,8 @@ function renderSheet(keepScroll){
   if ($('#clearPar')) $('#clearPar').onclick = () => { s.parapets = []; changed(); };
   if ($('#clearSb')) $('#clearSb').onclick = () => { s.setbacks = []; changed(); };
   if ($('#runLayout')) $('#runLayout').onclick = () => runLayout(a, true);
+  if ($('#useOpt')) $('#useOpt').onclick = () => { s.tilt = Math.round(optimumTilt(lat0(a))); changed(); };
+  if ($('#addMod')) $('#addMod').onclick = () => { const f = {}; sh.querySelectorAll('[data-mf]').forEach(i => f[i.dataset.mf] = i.value.trim()); const p = normPanel(f); if (!p || !p.voc || !p.isc || !p.vmp || !p.imp) return toast('Fill at least model, Pmax, Voc, Isc, Vmp, Imp, length and width'); if (p.vmp >= p.voc || p.imp >= p.isc) return toast('Check values: Vmp must be below Voc and Imp below Isc'); const m = new Map(LS.get(K_PANELS, []).map(x => [x.id, x])); m.set(p.id, p); LS.set(K_PANELS, [...m.values()]); s.panelId = p.id; toast('Module saved to your database'); changed(); };
   function changed(){
     const { parapets, setbacks, pitch, slopeAz, slopeEdge, flushTilt, ...rest } = s; LS.set('solarscout.lastSettings', rest);
     if (a.manual && a.modules?.length) toast('Layout re-distributed — manual module edits were replaced');
@@ -2551,7 +2618,7 @@ function layoutOpts(a){
   if (rule.mode === 'annual' || rule.mode === 'both'){ const g = shadeGridFor(a), thr = (Number(rule.maxLoss) || 5) / 100; o.shadeOk = (x, y) => lossAt(g, x, y) <= thr + 1e-9; }
   return o;
 }
-let showShadeMap = false, showDayMap = false, sunMapYear = false;
+let showShadeMap = false, showDayMap = false, sunMapYear = false, shadeOpacity = 1;
 function renderShadeMap(){
   if (!mapReady) return;
   const f = [];
@@ -2571,17 +2638,19 @@ function renderShadeMap(){
 // Conservative: a module counts as fully shaded in a time step when any shadow touches it (tilted rows: its lower edge).
 function runCheck(done){
   const O = sunSite(); if (!O) return;
-  const per = project.areas.map(a => ({ a, plane: areaPlane(a), shaded: new Float64Array(a.modules?.length || 0) }));
+  const per = project.areas.map(a => ({ a, plane: areaPlane(a), shaded: new Float64Array(a.modules?.length || 0), irr: new Float64Array(a.modules?.length || 0) }));
+  const MH = Array.from({ length: 12 }, () => Array.from({ length: 24 }, () => ({ t: 0, l: 0 })));
   const lat = O[1], months = [...Array(12).keys()];
   const totals = per.map(() => 0);
   const step = () => {
     const m = months.shift();
     if (m == null){
-      project.check = { at: Date.now(), rule: ruleLabel(), areas: {} };
+      project.check = { at: Date.now(), rule: ruleLabel(), areas: {}, mh: MH.map(r => r.map(c => c.t > 0 ? Math.round(c.l / c.t * 1000) / 10 : null)) };
       per.forEach((x, ai) => {
         const L = Array.from(x.shaded, v => totals[ai] ? v / totals[ai] * 100 : 0);
-        const mean = L.length ? L.reduce((p, q) => p + q, 0) / L.length : 0;
-        project.check.areas[x.a.id] = { sig: sigOf(x.a), losses: L.map(v => Math.round(v * 10) / 10), mean, max: L.length ? Math.max(...L) : 0, n5: L.filter(v => v > 5).length };
+        const I = Array.from(x.irr, v => totals[ai] ? v / totals[ai] * 100 : 0);
+        const mean = L.length ? L.reduce((p, q) => p + q, 0) / L.length : 0, irrMean = I.length ? I.reduce((p, q) => p + q, 0) / I.length : 0;
+        project.check.areas[x.a.id] = { sig: sigOf(x.a), losses: L.map(v => Math.round(v * 10) / 10), irr: I.map(v => Math.round(v * 10) / 10), mean, irrMean, max: L.length ? Math.max(...L) : 0, n5: L.filter(v => v > 5).length };
       });
       markDirty(); done && done(); return;
     }
@@ -2589,13 +2658,13 @@ function runCheck(done){
     for (let h = -7.75; h <= 7.75; h += 0.5){
       const s = sunAt(lat, dec, h); if (s.el < 2 * D2R) continue;
       const am = 1 / Math.sin(s.el), dni = 1353 * Math.pow(0.7, Math.pow(am, 0.678));
-      const sc = sunScene(s, O), fr = sc.fracs;
+      const sc = sunScene(s, O), fr = sc.fracs, ir = sc.irr, hb = Math.min(23, Math.max(0, Math.floor(12 + h))), cell = MH[m][hb];
       per.forEach((x, ai) => {
         const cosI = Math.sin(s.el) * Math.cos(x.plane.tilt) + Math.cos(s.el) * Math.sin(x.plane.tilt) * Math.cos(s.az - x.plane.az);
         const wb = dni * Math.max(0, cosI), wd = 0.1 * dni * (1 + Math.cos(x.plane.tilt)) / 2;
         totals[ai] += wb + wd;
         const idx = project.areas.indexOf(x.a);
-        for (let mi = 0; mi < x.shaded.length; mi++){ const f = fr[idx + ':' + mi]; if (f) x.shaded[mi] += wb * f; }
+        for (let mi = 0; mi < x.shaded.length; mi++){ const f = fr[idx + ':' + mi]; cell.t += wb + wd; if (f){ x.shaded[mi] += wb * f; x.irr[mi] += wb * (ir[idx + ':' + mi] || 0); cell.l += wb * f; } }
       });
     }
     setTimeout(step, 0);
@@ -2679,7 +2748,8 @@ function sunScene(sun, O){
       for (let i = 0; i < 3; i++) for (let h = 0; h < 2; h++)
         subs.push(o === 'L' ? { sec: i, u0: h / 2, u1: (h + 1) / 2, w0: i / 3, w1: (i + 1) / 3 } : { sec: i, u0: i / 3, u1: (i + 1) / 3, w0: h / 2, w1: (h + 1) / 2 });
       if (!tilted){
-        subs.forEach(c => { const f = 0.03; c.poly = [at(c.u0 + f / 3, c.w0 + f / 3), at(c.u1 - f / 3, c.w0 + f / 3), at(c.u1 - f / 3, c.w1 - f / 3), at(c.u0 + f / 3, c.w1 - f / 3)]; });
+        subs.forEach(c => { const f = 0.03; c.poly = [at(c.u0 + f / 3, c.w0 + f / 3), at(c.u1 - f / 3, c.w0 + f / 3), at(c.u1 - f / 3, c.w1 - f / 3), at(c.u0 + f / 3, c.w1 - f / 3)];
+          c.samp = []; for (const ru of [0.25, 0.75]) for (const rw of [1 / 6, 0.5, 5 / 6]) c.samp.push(at(c.u0 + (c.u1 - c.u0) * ru, c.w0 + (c.w1 - c.w0) * rw)); });
         targets.push({ subs, key, ll: m }); return;
       }
       const fz = (a.faces || [])[mi] === 'B' && a.stats.faceAz2 != null ? a.stats.faceAz2 : a.stats.faceAz;
@@ -2697,6 +2767,12 @@ function sunScene(sun, O){
         const z = (lv + up) * slopeDim * Math.sin(tilt), dz = vec(z);
         // a point at height z is in the shade when its ground projection (along the sun ray) is
         c.pts = [0.15, 0.5, 0.85].map(r => { const Q = at(c.u0 + (c.u1 - c.u0) * r, wl); return [Q[0] + dz[0], Q[1] + dz[1]]; });
+        // surface samples for the irradiance (area) loss, each projected from its own height
+        c.samp = [];
+        for (const ru of [0.25, 0.75]) for (const rw of [1 / 6, 0.5, 5 / 6]){
+          const w = c.w0 + (c.w1 - c.w0) * rw, upw = low0 ? w : 1 - w, d2 = vec((lv + upw) * slopeDim * Math.sin(tilt)), Q = at(c.u0 + (c.u1 - c.u0) * ru, w);
+          c.samp.push([Q[0] + d2[0], Q[1] + d2[1]]);
+        }
       });
       targets.push({ subs, key, ll: m });
     });
@@ -2705,20 +2781,23 @@ function sunScene(sun, O){
   const cell = 4, grid = new Map(), cells = (bb, fn) => { for (let x = Math.floor(bb.x0 / cell); x <= Math.floor(bb.x1 / cell); x++) for (let y = Math.floor(bb.y0 / cell); y <= Math.floor(bb.y1 / cell); y++) fn(x + ',' + y); };
   shadows.forEach((s, i) => { s.bb = bboxOf(s.pts); cells(s.bb, c => { let l = grid.get(c); if (!l) grid.set(c, l = []); l.push(i); }); });
   const near = (bb, key) => { const out = new Set(); cells(bb, c => { for (const i of grid.get(c) || []){ const s = shadows[i]; if (s.src !== key && !(bb.x1 < s.bb.x0 || bb.x0 > s.bb.x1 || bb.y1 < s.bb.y0 || bb.y0 > s.bb.y1)) out.add(i); } }); return [...out]; };
-  const shaded = [], shadedKeys = [], fracs = {};
+  const shaded = [], shadedKeys = [], fracs = {}, irr = {};
   targets.forEach(t => {
-    const lost = [0, 0, 0];
+    const lost = [0, 0, 0]; let nSh = 0, nPts = 0;
     t.subs.forEach(c => {
-      const geom = c.poly || c.pts, bb = bboxOf(geom), cand = near(bb, t.key);
-      const hit = cand.some(i => c.poly ? overlaps(c.poly, shadows[i].pts) : c.pts.some(p => pip(p, shadows[i].pts)));
+      const geom = (c.poly || c.pts).concat(c.samp || []), bb = bboxOf(geom), cand = near(bb, t.key);
+      const shadedPts = (c.samp || []).filter(p => cand.some(i => pip(p, shadows[i].pts))).length;
+      nSh += shadedPts; nPts += (c.samp || []).length;
+      // electrical: a half-cell string is lost as soon as any of its cells is shaded (bypass logic)
+      const hit = shadedPts > 0 || cand.some(i => c.poly ? overlaps(c.poly, shadows[i].pts) : c.pts.some(p => pip(p, shadows[i].pts)));
       if (hit) lost[c.sec] += 0.5;
     });
     // each diode section = 1/3 of the module; a half-cut half shaded ≈ half of that section
     const f = (lost[0] + lost[1] + lost[2]) / 3;
-    if (f > 0){ shaded.push(t.ll); shadedKeys.push(t.key); fracs[t.key] = f; }
+    if (f > 0){ shaded.push(t.ll); shadedKeys.push(t.key); fracs[t.key] = f; irr[t.key] = nPts ? nSh / nPts : 0; }
   });
   const powerLost = targets.length ? Object.values(fracs).reduce((x, y) => x + y, 0) / targets.length : 0;
-  return { shadows: shadows.map(s => s.pts.map(P.inv)), shaded, shadedKeys, fracs, powerLost, total: targets.length, P };
+  return { shadows: shadows.map(s => s.pts.map(P.inv)), shaded, shadedKeys, fracs, irr, powerLost, total: targets.length, P };
 }
 
 // Sun path diagram (Cartesian: azimuth × elevation). Curves = 21st of each month, loops = clock hours (analemmas).
@@ -2989,6 +3068,7 @@ function normPanel(r){
     cells: n(pick('cells', 'cellcount', 'ncells')), vmax: n(pick('vmax', 'maxsystemvoltage', 'vsys')) };
   if (!p.model || !p.pmax || !p.length || !p.width) return null;
   if (p.length < 10) { p.length *= 1000; p.width *= 1000; } // given in metres
+  if (!p.eff) p.eff = Math.round(p.pmax / (p.length * p.width / 1e6 * 1000) * 1000) / 10;
   p.id = 'u-' + (p.manufacturer + '-' + p.model).toLowerCase().replace(/[^a-z0-9]+/g, '-');
   return p;
 }
